@@ -273,8 +273,11 @@ the same shape as devices.json (`config/visitors.example.json` shows two):
 
 Never in devices.json: an inventory entry makes an address a device
 whose silence pages a warning, and a phone leaving is not a failure. The
-label only changes what the pages, the daily summary and the visit
-records call the address. `[visitors] file` in config.toml moves the
+label changes what the pages, the daily summary and the visit records
+call the address, and lifts the 5-minute limit: an unlabelled address
+that stays longer pages as a possible device when it goes, a labelled
+one is a visit however long it stays (a Mac's HomeKit daemon can sit on
+the mesh for most of an hour while the hubs restart). `[visitors] file` in config.toml moves the
 file; the web pages read it on every request, and the recorder within
 a minute of a change.
 

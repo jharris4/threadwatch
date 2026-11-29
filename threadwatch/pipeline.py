@@ -216,7 +216,9 @@ class Pipeline:
         self.names.persist_rotations = not ephemeral
         # Labels for visiting addresses (config/visitors.json). Never the
         # inventory: an inventory entry makes an address a device whose
-        # silence pages; a label only changes what a visit is called.
+        # silence pages; a label names the visits and lifts the
+        # BRIEF_VISIT_S limit, so a labelled child's stay is a visit
+        # however long.
         self.visitor_names = VisitorNames(getattr(cfg, "visitors_path", None))
         if not ephemeral:
             from .snapshot import remember_capture
@@ -692,7 +694,7 @@ class Pipeline:
                 ours = dominant is None or row.get("pan") in (None, dominant)
                 if ours and "heard_since" not in row:
                     self._mark_stretch_from_log(addr, row)
-                if ours and self._brief_visit(addr, row) is not None:
+                if ours and self._visit_length(addr, row) is not None:
                     # A visitor, announced or not: a run from before visits
                     # were filed flagged its silence as device_quiet and
                     # left the row to show "still quiet" for a month.
@@ -5962,18 +5964,21 @@ class Pipeline:
     # longest-gone are forgotten, and their next visit is first seen again.
     VISITS_MAX = 256
 
-    def _brief_visit(self, addr: str, row: dict) -> float | None:
+    def _visit_length(self, addr: str, row: dict) -> float | None:
         """How long a visitor was heard, or None for a device. A visitor is
-        an address nobody named, heard for under BRIEF_VISIT_S in its
-        latest stretch of presence (heard_since; first_seen for a row from
-        before stretches were marked), that was a child: a router that
-        appeared and died within minutes is a device missing from the
-        inventory, and its silence is still a silence."""
+        an address not in the inventory that was a child, and either is
+        labelled in visitors.json or was heard for under BRIEF_VISIT_S in
+        its latest stretch of presence (heard_since; first_seen for a row
+        from before stretches were marked). A labelled one may stay as long
+        as it likes: on 2026-11-29 a Mac's HomeKit daemon joined while both
+        Apple TVs restarted and stayed 42 min. A router that appeared and
+        died within minutes is a device missing from the inventory, and its
+        silence is still a silence."""
         first = row.get("heard_since", row.get("first_seen"))
         if first is None or self.names.name(addr) is not None:
             return None
         heard_for = row["last_seen"] - first
-        if heard_for >= self.BRIEF_VISIT_S:
+        if heard_for >= self.BRIEF_VISIT_S and self.visitor_names.name(addr) is None:
             return None
         if (rloc16_role(row.get("rloc16")) or {}).get("role") == "router":
             return None
@@ -6033,15 +6038,17 @@ class Pipeline:
             mac = self._mac_counter.get(addr, {}).get(seq)
             generations.append({"sequence": seq, "mle_counter": mle[0] if mle else None,
                                 "counter": mac[0] if mac else None})
-        self._emit("visitor_left", "info", now, addr=addr, name=self.visitor_names.name(addr), visit=visit,
+        label = self.visitor_names.name(addr)
+        what = (f"{label}, labelled in visitors.json, so a visitor however long it stays" if label else
+                "a visitor (a phone or tablet joining the mesh briefly to reach a HomeKit accessory)")
+        self._emit("visitor_left", "info", now, addr=addr, name=label, visit=visit,
                    first_seen=since, last_seen=row["last_seen"],
                    heard_for_s=round(heard_for), silent_for_s=round(now - row["last_seen"]),
                    frames=row.get("frames"), rloc16=row.get("rloc16"),
                    parent=parent, parent_addr=parent_addr, rssi_dbm=row.get("rssi"),
                    generations=generations,
                    note=(f"an address not in the inventory, heard for {round(heard_for)} s and then no "
-                         "more: a visitor (a phone or tablet joining the mesh briefly to reach a HomeKit "
-                         "accessory), not a device that failed"))
+                         f"more: {what}, not a device that failed"))
         self._forget(addr)
         if persist:
             self.seen.save()
@@ -6100,7 +6107,7 @@ class Pipeline:
 
         An address that was only ever a brief visitor is not quiet, it has
         left: its visit is filed instead and its row goes."""
-        if self._brief_visit(addr, row) is not None:
+        if self._visit_length(addr, row) is not None:
             self._file_visit(addr, row, now, persist)
             return
         self.quiet_reported.add(addr)

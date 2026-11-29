@@ -592,8 +592,9 @@ class QuietPolicyTest(unittest.TestCase):
         nobody named, was reset under another the next morning, and the one
         in between stayed quiet and unknown in every daily summary. After
         [quiet] forget_unnamed_s it is dropped with a record of what was
-        known; a named device, an unnamed router and a labelled phone are
-        kept, as is everything while the setting is 0."""
+        known; a named device and an unnamed router are kept, as is
+        everything while the setting is 0. A labelled phone is never
+        forgotten: its stay, however long, is filed as a visit first."""
         lingerer, new_router, phone = "5a5a5a5a5a5a5a5a", "6b6b6b6b6b6b6b6b", "7c7c7c7c7c7c7c7c"
         d = Path(self.tmp.name)
         (d / "visitors.json").write_text(json.dumps([{"name": "Sam's iPhone", "extendedAddress": phone}]))
@@ -622,7 +623,8 @@ class QuietPolicyTest(unittest.TestCase):
         self.assertNotIn(lingerer, pipe.quiet_reported)
         self.assertNotIn(lingerer, pipe.observed_names)
         self.assertEqual(sorted(a for a in (SENSOR, new_router, phone, ROUTER) if a in pipe.seen.table),
-                         sorted((SENSOR, new_router, phone, ROUTER)))
+                         sorted((SENSOR, new_router, ROUTER)))
+        self.assertEqual([r["addr"] for r in pipe.events.records if r["event"] == "visitor_left"], [phone])
         self.assertNotIn(lingerer, pipe.summary(last + 3 * 86400)["unknown"])
         # Saved at once: a restart does not bring the row back.
         self.assertNotIn(lingerer, self._pipe().seen.table)
@@ -651,6 +653,31 @@ class QuietPolicyTest(unittest.TestCase):
         self.assertEqual(about, [("device_first_seen", None), ("visitor_left", "Sam's iPhone"),
                                  ("visitor_returned", "Sam's iPhone")])
         self.assertEqual(self._quiet(pipe), [])
+
+    def test_a_labelled_visitor_that_stays_long_is_still_a_visitor(self):
+        """A laptop's HomeKit daemon can sit on the mesh as a child for most
+        of an hour while the hubs restart. Labelled, its silence is a visit
+        ending however long it stayed; unlabelled, the same stay pages as a
+        possible device, and so does a labelled address that held a router
+        id."""
+        laptop, lingerer, odd = "5a5a5a5a5a5a5a5a", "6b6b6b6b6b6b6b6b", "7c7c7c7c7c7c7c7c"
+        d = Path(self.tmp.name)
+        (d / "visitors.json").write_text(json.dumps([{"name": "Sam's Laptop", "extendedAddress": laptop},
+                                                     {"name": "Odd One", "extendedAddress": odd}]))
+        self.cfg.visitors_path = d / "visitors.json"
+        pipe = self._pipe()
+        t0 = 1_700_000_000.0
+        for i in range(0, 42 * 60, 20):
+            for addr in (laptop, lingerer, odd):
+                pipe.ingest(frame(t0 + i, addr))
+        pipe.seen.table[odd]["rloc16"] = "4800"             # router 18
+        pipe.periodic(t0 + 42 * 60 + 40 * 60)
+        self.assertEqual(sorted(self._quiet(pipe)), sorted([lingerer, odd]))
+        visits = [r for r in pipe.events.records if r["event"] == "visitor_left"]
+        self.assertEqual([(v["addr"], v["name"], v["heard_for_s"]) for v in visits],
+                         [(laptop, "Sam's Laptop", 42 * 60 - 20)])
+        self.assertIn("labelled in visitors.json", visits[0]["note"])
+        self.assertNotIn(laptop, pipe.seen.table)
 
     def test_a_visitor_back_under_the_same_address_is_a_return_visit_not_first_seen(self):
         """Its row was dropped with the visit, but the recorder keeps a

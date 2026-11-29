@@ -807,7 +807,7 @@ class RecorderAvailabilityTest(unittest.TestCase):
         self.assertEqual((pipe.names.name(self.NEW), pipe.names.hold_s(self.NEW)), ("Fence Motion", 7200.0))
         self.assertIn(self.NEW, pipe.names.learned)                    # named, not confirmed
         self.assertEqual(pipe.seen.table[self.OLD]["rotated_to"], self.NEW)
-        self.assertIsNone(pipe._brief_visit(self.NEW, pipe.seen.table[self.NEW]))   # never filed as a visit
+        self.assertIsNone(pipe._visit_length(self.NEW, pipe.seen.table[self.NEW]))   # never filed as a visit
         self.assertEqual(pipe._haavail.mapping[self.READDED]["name"], "Fence Motion")   # the tracker's label
         again = DeviceNames(self.cfg.devices_path, None, self.cfg.state_dir / "device-rotations.json")
         self.assertEqual(again.name(self.NEW), "Fence Motion")    # every later process too

@@ -767,8 +767,10 @@ class VisitorNames:
     household's phones), in the inventory's shape (name, extendedAddress
     or extendedAddresses) but deliberately not in the inventory. An
     inventory entry makes an address a device whose silence pages; a
-    visitor's silence is a visit ending. The label only changes what the
-    pages and the visit records call the address. Missing file: no
+    visitor's silence is a visit ending. The label changes what the pages
+    and the visit records call the address, and makes every stay of it as
+    a child a visit, however long (an unlabelled one must leave within
+    5 min). Missing file: no
     labels. A damaged file is said once and ignored, as devices.json is."""
 
     def __init__(self, path: Path | None):

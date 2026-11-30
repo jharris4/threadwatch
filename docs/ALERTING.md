@@ -99,9 +99,9 @@ pages (docs/REVIEW.md) are the way to read them back. Fields common to all: `ts`
 | `partition_or_leader_change` | warning | `previous`, `current`, each with `partition`, `leader_router` and `leader` (the router id with the device's name once the MLE layer has matched it); logged once the change has held for `[partition] settle_s` |
 | `partition_storm` | warning | `previous`, `current` (as above), `partitions` (distinct states seen), `leaders`, `changes` (flips), `since`, `until`, `duration_s`, `note`; several changes inside `[partition] settle_s`, logged as one |
 | `lone_partition` | notice | `previous`, `current` (as above, the same state), `addr`, `name`, `partition`, `leader_router` (the lone router's own partition and router id), `changes`, `since`, `until`, `duration_s`, `note`; held changes that were one router leading a partition of its own, logged instead of `partition_storm` |
-| `leader_stalled` | warning | `partition`, `leader_router`, `leader`, `addr`, `name`, `id_sequence`, `since`, `stalled_for_s`, `last_carried_by`, `leader_last_seen`, `leader_silent_for_s`, `note` |
+| `leader_stalled` | warning once a stall reaches `[partition] warn_s`; for a stall that ends sooner, logged when it ends: notice when the sequence came back two or more steps ahead (`kept_counting`, the leader's advertisements went unheard), warning when one step (its timer stopped and started again) | `partition`, `leader_router`, `leader`, `addr`, `name`, `id_sequence`, `since`, `stalled_for_s`, `last_carried_by`, `leader_last_seen`, `leader_silent_for_s`, `note`; for a stall logged when it ends also `resumed_sequence`, `advanced_by`, `kept_counting` |
 | `router_set_changed` | notice | `promoted`, `demoted` (each a list of `router_id`, `rloc16`, `addr`, `name`, `label`), `routers`, `previous_routers`, `previous_sample_ts`, `sample_ts`, `note`; from the `[otbr]` inventory's router table, one per pair of samples that differ |
-| `leader_resumed` | info | `partition`, `leader_router`, `leader`, `addr`, `name`, `since`, `stalled_for_s`, `note`; closes a `leader_stalled` |
+| `leader_resumed` | info | `partition`, `leader_router`, `leader`, `addr`, `name`, `since`, `stalled_for_s`, `resumed_sequence`, `advanced_by`, `kept_counting` (all three null when a partition change ended it), `note`; closes a `leader_stalled` |
 | `srp_refused` | warning | `addr`, `name`, `rcode`, `rcode_name`, `refusals`, `since`, `refused_for_s`, `accepted_ts` (the last accepted registration, if one was heard), `server` (the anycast locator answered from, when readable), `note`; once per streak |
 | `srp_accepted` | info | `addr`, `name`, `refusals`, `since`, `refused_for_s`, `server`, `note`; only after an `srp_refused` went out |
 | `device_rebooted` | notice; info for a planned reboot (a firmware update, a commanded reset) or one shared by three or more devices within 5 min | `addr` (null for a Matter node the `[ha_availability]` map does not have), `name`, `node_id`, `reason` (Matter BootReason, 0-6; 0 when the device does not report one), `reason_name`, `crowd`, `boots` (how many the reboot count says fell since the read before; only the last is dated), `note`; dated when the device booted, up to `[matter_boots] poll_s` (an hour) before it is logged here, and further back after polls that failed: as far as the last read that answered |
@@ -438,21 +438,32 @@ device has sent under, with the first and last frame under each) carry the
 rest.
 
 `leader_stalled` is the leader failing while it still answers. The leader
-increments the Route64 ID sequence every few seconds as long as its timers
+increments the Route64 ID sequence about every 10 s as long as its timers
 run, and every router repeats the newest it has heard in its own
 Advertisements, so the sniffer sees the sequence advance from wherever it
-sits. When it stops for `[partition] stall_s` (default 60 s) while the
-mesh is still heard, the warning names the leader, the stuck sequence,
-which router last carried it, and when the leader itself was last heard:
-"its stack still answers while its leader timer has stopped" when its own
-frames are recent, "it is gone" when they are not. Routers give a leader up
-120 s after the last advance they saw and each becomes the leader of a
-partition of its own, so the warning lands about a minute before that
-storm. On 2026-09-22 an ALPSTUGA leader stopped advertising at 11:44:32,
-kept its sequence at 164 from 11:46 and answered Link Requests until it
-died at 11:48:25; every router timed out at 11:48:13. `leader_resumed`
-(info) closes the episode when the sequence moves again or the partition
-changes.
+sits. Routers give a leader up 120 s after the last advance they saw and
+each becomes the leader of a partition of its own. On 2026-09-22 an
+ALPSTUGA leader stopped advertising at 11:44:32, kept its sequence at 164
+from 11:46 and answered Link Requests until it died at 11:48:25; every
+router timed out at 11:48:13.
+
+A leader that keeps counting but whose Advertisements go unheard looks the
+same from outside until the sequence comes back: on 2026-11-30 an outlet
+leader went 60 to 100 s at a time with no advance reaching the mesh, five
+times in a night; the two read from the capture came back 8 and 6 steps
+ahead. So a sequence that stops for `[partition] stall_s` (default 60 s)
+while the mesh is still heard opens a stall quietly. If it is still open
+at `[partition] warn_s` (default 100 s, about 20 s before the routers give
+up) the warning names the leader, the stuck sequence, which router last
+carried it, and when the leader itself was last heard: "it still answers,
+but no advance of its sequence has reached the mesh" when its own frames
+are recent, "it is gone" when they are not. A stall that ends before
+`warn_s` is logged when it ends, by the size of the step: two or more is a
+notice that the leader kept counting and only its advertisements were
+missed; one is a warning that its timer stopped and started again. A stall
+cut short by a partition change is left to `partition_or_leader_change`,
+and one cut by a hole in the capture is dropped. `leader_resumed` (info)
+closes every stall that was logged, with the step it came back at.
 
 `partition_or_leader_change` and `partition_storm` are the same detector
 with a settling window. A change of partition id or leader router id is

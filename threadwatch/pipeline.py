@@ -3476,6 +3476,8 @@ class Pipeline:
         last = self.last_frame
         if last is not None and ts - last.ts > self.cfg.partition_stall_s:
             self._reset_leader_pulse(None, ts, None)
+            if self._leader_stalled is not None and not self._leader_stalled["warned"]:
+                self._leader_stalled = None     # the hole, not the leader: nothing to judge
         hold = self._partition_hold
         if cur != self.partition:
             if hold is None:
@@ -3612,31 +3614,70 @@ class Pipeline:
             return
         if self._leader_seq is None or 0 < ((sequence - self._leader_seq) & 0xFF) < 128:
             self._leader_seq, self._leader_seq_ts, self._leader_seq_from = sequence, ts, sender
-            self._close_leader_stall(ts, "the sequence is advancing again")
+            self._close_leader_stall(ts, "the sequence is advancing again", sequence)
 
-    def _close_leader_stall(self, ts: float, how: str) -> None:
+    def _close_leader_stall(self, ts: float, how: str, sequence: int | None = None) -> None:
+        """End the stall episode. One that never reached [partition] warn_s
+        is judged here, now that its outcome is known: a sequence that comes
+        back two or more ahead was counted all along and only the leader's
+        Advertisements were missed (notice); one that comes back a single
+        step ahead is a leader timer that stopped and started again
+        (warning). One cut short by a partition change says nothing of its
+        own: partition_or_leader_change reports that."""
         ep = self._leader_stalled
         if ep is None:
             return
         self._leader_stalled = None
+        gap = ts - ep["since"]
+        advanced = None if sequence is None else (sequence - ep["id_sequence"]) & 0xFF
+        counted = advanced is not None and advanced >= 2
+        if advanced is not None:
+            how += (f" at {sequence}, {advanced} ahead: the leader kept counting and only its advertisements "
+                    "went unheard" if counted else
+                    f" at {sequence}, one ahead: the leader's timer stopped and started again")
+        if not ep["warned"]:
+            if advanced is None:
+                return
+            label = ep["leader"]
+            if counted:
+                note = (f"no advance of leader {label}'s router-id sequence reached the mesh for {fmt_span(gap)}, "
+                        f"but it kept counting: the sequence came back at {sequence}, {advanced} ahead of "
+                        f"{ep['id_sequence']}. Its advertisements were missed; the leader did not stall. The "
+                        "routers give a leader up 120 s after the last advance they hear")
+            else:
+                note = (f"leader {label} held the router-id sequence at {ep['id_sequence']} for {fmt_span(gap)} "
+                        f"and then moved it one step, to {sequence}: its leader timer stopped and started "
+                        "again. The routers give a leader up 120 s after the last advance they hear")
+            self._emit("leader_stalled", "notice" if counted else "warning", ts,
+                       **{k: v for k, v in ep.items() if k != "warned"}, stalled_for_s=round(gap),
+                       resumed_sequence=sequence, advanced_by=advanced, kept_counting=counted, note=note)
         self._emit("leader_resumed", "info", ts, partition=ep["partition"],
                    leader_router=ep["leader_router"], leader=ep["leader"], addr=ep.get("addr"),
-                   name=ep.get("name"), since=ep["since"], stalled_for_s=round(ts - ep["since"]),
-                   note=f"leader {ep['leader']}: {how} after {fmt_span(ts - ep['since'])}")
+                   name=ep.get("name"), since=ep["since"], stalled_for_s=round(gap),
+                   resumed_sequence=sequence, advanced_by=advanced,
+                   kept_counting=None if advanced is None else counted,
+                   note=f"leader {ep['leader']}: {how} after {fmt_span(gap)}")
 
     def _check_leader(self, now: float) -> None:
         """leader_stalled: the current partition's ID sequence has not
         advanced for [partition] stall_s although the mesh is still heard.
-        The leader increments it every few seconds while its timers run;
-        the routers give it up 120 s after the last advance they saw and
-        each starts a partition of its own, so this is the warning before
-        that storm, with the leader named."""
+        The leader increments it about every 10 s while its timers run and
+        the routers repeat the newest they have heard; they give the leader
+        up 120 s after the last advance and each starts a partition of its
+        own. A leader that keeps counting but whose Advertisements go
+        unheard looks the same until the sequence comes back, so the
+        episode opens quietly at stall_s, warns at warn_s (the storm is
+        close by then, whatever the cause) and an episode that ends before
+        warn_s is judged by _close_leader_stall."""
         part = self.partition
         seq_ts = self._leader_seq_ts
-        if part is None or seq_ts is None or self._partition_hold is not None or self._leader_stalled is not None:
+        if part is None or seq_ts is None or self._partition_hold is not None:
+            return
+        ep = self._leader_stalled
+        if ep is not None and ep["warned"]:
             return
         stalled = now - seq_ts
-        if stalled < self.cfg.partition_stall_s:
+        if stalled < (self.cfg.partition_stall_s if ep is None else self.cfg.partition_warn_s):
             return
         heard = self._last_frame_heard()
         if heard is None or now - heard > self.cfg.partition_stall_s:
@@ -3647,19 +3688,23 @@ class Pipeline:
         last_seen = row.get("last_seen") if row else None
         label = self.leader_label(part[1])
         silent = None if last_seen is None else max(0.0, now - last_seen)
+        ep = self._leader_stalled = {
+            "partition": part[0], "leader_router": part[1], "leader": label, "addr": addr,
+            "name": who.get("leader_name"), "id_sequence": self._leader_seq, "since": seq_ts,
+            "last_carried_by": self._label(self._leader_seq_from), "leader_last_seen": last_seen,
+            "leader_silent_for_s": None if silent is None else round(silent), "warned": False}
+        if stalled < self.cfg.partition_warn_s:
+            return
         if silent is None:
             tail = "the sniffer has no frame from the leader itself to date it by"
         elif silent > self.cfg.partition_stall_s:
             tail = f"the leader itself has not been heard for {fmt_span(silent)}: it is gone"
         else:
-            tail = (f"the leader's own last frame was {fmt_span(silent)} ago: its stack still answers "
-                    "while its leader timer has stopped")
-        self._leader_stalled = {"partition": part[0], "leader_router": part[1], "leader": label,
-                                "addr": addr, "name": who.get("leader_name"), "since": seq_ts}
-        self._emit("leader_stalled", "warning", now, partition=part[0], leader_router=part[1],
-                   leader=label, addr=addr, name=who.get("leader_name"), id_sequence=self._leader_seq,
-                   since=seq_ts, stalled_for_s=round(stalled), last_carried_by=self._label(self._leader_seq_from),
-                   leader_last_seen=last_seen, leader_silent_for_s=None if silent is None else round(silent),
+            tail = (f"the leader's own last frame was {fmt_span(silent)} ago: it still answers, but no "
+                    "advance of its sequence has reached the mesh")
+        ep["warned"] = True
+        self._emit("leader_stalled", "warning", now, **{k: v for k, v in ep.items() if k != "warned"},
+                   stalled_for_s=round(stalled),
                    note=f"leader {label} has not advanced the router-id sequence ({self._leader_seq}) for "
                         f"{fmt_span(stalled)} while the mesh is still heard; {tail}. The routers give a "
                         "leader up 120 s after the last advance and each starts a partition of its own")

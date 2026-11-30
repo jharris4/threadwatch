@@ -468,9 +468,15 @@ def group_episodes(records: list[dict], now: float | None = None, resolve=None, 
                                   f"-{len(rec.get('demoted') or [])}", rec.get("note", ""))
         elif ev == "leader_stalled":
             addr = _addr(rec) or f"r{rec.get('leader_router')}"
-            open_leader[addr] = new("partition", rec, f"leader stalled: {rec.get('leader')}",
-                                    f"sequence {rec.get('id_sequence')} stuck for "
-                                    f"{fmt_duration(rec.get('stalled_for_s') or 0)}", end=None)
+            if rec.get("kept_counting"):
+                open_leader[addr] = new("partition", rec, f"leader advertisements missed: {rec.get('leader')}",
+                                        f"no advance heard from sequence {rec.get('id_sequence')} for "
+                                        f"{fmt_duration(rec.get('stalled_for_s') or 0)}; it kept counting, to "
+                                        f"{rec.get('resumed_sequence')}", end=None)
+            else:
+                open_leader[addr] = new("partition", rec, f"leader stalled: {rec.get('leader')}",
+                                        f"sequence {rec.get('id_sequence')} stuck for "
+                                        f"{fmt_duration(rec.get('stalled_for_s') or 0)}", end=None)
         elif ev == "leader_resumed":
             addr = _addr(rec) or f"r{rec.get('leader_router')}"
             ep = open_leader.pop(addr, None)

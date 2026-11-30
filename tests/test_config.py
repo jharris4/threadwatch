@@ -336,6 +336,12 @@ class EventsKeepDaysTest(unittest.TestCase):
                 self._load(f"[quiet]\nsilence_s = {bad}\n")
             self.assertIn("[quiet] silence_s must be more than 0 seconds", str(cm.exception))
 
+    def test_a_stall_warning_cannot_come_before_the_stall_opens(self):
+        self.assertEqual(self._load("[partition]\nstall_s = 60\nwarn_s = 60\n").partition_warn_s, 60)
+        with self.assertRaises(ValueError) as cm:
+            self._load("[partition]\nstall_s = 60\nwarn_s = 50\n")
+        self.assertIn("[partition] warn_s (50) must be at least stall_s (60)", str(cm.exception))
+
     def test_forget_unnamed_s_defaults_to_three_days_zero_keeps_negative_refused(self):
         self.assertEqual(self._load("[network]\nchannel = 25\n").quiet_forget_unnamed_s, 3 * 86400)
         self.assertEqual(self._load("[quiet]\nforget_unnamed_s = 0\n").quiet_forget_unnamed_s, 0)
@@ -552,6 +558,7 @@ class ExampleConfigTest(unittest.TestCase):
         ("ha_availability", "registry_refresh_s"): ("ha_availability_registry_refresh_s", 3600, 600),
         ("retransmissions", "confirm_s"): ("retrans_confirm_s", 300, 60),
         ("partition", "stall_s"): ("partition_stall_s", 60, 45),
+        ("partition", "warn_s"): ("partition_warn_s", 100, 90),
         ("partition", "settle_s"): ("partition_settle_s", 30, 0),
         ("rejoins", "wave_s"): ("rejoin_wave_s", 60, 0),
         ("rejoins", "wave_devices"): ("rejoin_wave_devices", 3, 5),

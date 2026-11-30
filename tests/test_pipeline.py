@@ -5745,34 +5745,102 @@ class LeaderAndPartitionTest(unittest.TestCase):
         self.assertEqual(self._events("leader_stalled"), [])
         # From here the other routers keep repeating 164 and the leader is heard
         # (a Link Accept, say) without advancing it.
-        for i in range(1, 5):
+        for i in range(1, 6):
             self._adv(t0 + 60 + 20 * i, self.R2, 164)
             self._adv(t0 + 60 + 20 * i + 3, self.R3, 164)
             self._adv(t0 + 60 + 20 * i + 6, ROUTER, 164)
         self.pipe.periodic(t0 + 60 + 55)
-        self.assertEqual(self._events("leader_stalled"), [])           # 55 s: under the threshold
+        self.assertFalse(self.pipe.partition_status()["stalled"])      # 55 s: under stall_s
         self.pipe.periodic(t0 + 60 + 62)
+        # 62 s: the stall is open, but whether the leader stopped or only its
+        # advertisements went missing is not known yet, so nothing is said.
+        self.assertEqual(self._events("leader_stalled"), [])
+        self.assertTrue(self.pipe.partition_status()["stalled"])
+        self.pipe.periodic(t0 + 60 + 102)
         stalled = self._events("leader_stalled")
         self.assertEqual(len(stalled), 1)
         rec = stalled[0]
+        self.assertEqual(rec["severity"], "warning")
         self.assertEqual((rec["leader_router"], rec["leader"], rec["addr"], rec["name"], rec["id_sequence"]),
                          (60, "r60 (Hall Router)", ROUTER, "Hall Router", 164))
         self.assertEqual(rec["since"], t0 + 60)
-        self.assertEqual(rec["stalled_for_s"], 62)
-        self.assertIn("has not advanced the router-id sequence (164) for 62 s", rec["note"])
-        self.assertIn("its stack still answers while its leader timer has stopped", rec["note"])
+        self.assertEqual(rec["stalled_for_s"], 102)
+        self.assertEqual(rec["last_carried_by"], "Hall Router")
+        self.assertIn("has not advanced the router-id sequence (164) for 102 s", rec["note"])
+        self.assertIn("it still answers, but no advance of its sequence has reached the mesh", rec["note"])
         self.assertIn("120 s after the last advance", rec["note"])
-        self.assertTrue(self.pipe.partition_status()["stalled"])
-        self.pipe.periodic(t0 + 60 + 92)
+        self.assertNotIn("warned", rec)
+        self.pipe.periodic(t0 + 60 + 115)
         self.assertEqual(len(self._events("leader_stalled")), 1)      # said once per stall
-        # The sequence moves again: the episode closes.
-        self._adv(t0 + 60 + 100, self.R3, 165)
+        # The sequence moves again: the episode closes, and the size of the step says why.
+        self._adv(t0 + 60 + 118, self.R3, 165)
         resumed = self._events("leader_resumed")
         self.assertEqual(len(resumed), 1)
-        self.assertEqual(resumed[0]["stalled_for_s"], 100)
-        self.assertIn("the sequence is advancing again after 100 s", resumed[0]["note"])
+        self.assertEqual((resumed[0]["stalled_for_s"], resumed[0]["advanced_by"], resumed[0]["kept_counting"]),
+                         (118, 1, False))
+        self.assertIn("the sequence is advancing again at 165, one ahead: the leader's timer stopped and "
+                      "started again after 118 s", resumed[0]["note"])
         self.assertFalse(self.pipe.partition_status()["stalled"])
         self.assertEqual(self.pipe.partition_status()["id_sequence"], 165)
+        self.assertEqual(len(self._events("leader_stalled")), 1)      # the warning already said it
+
+    def _quiet_leader(self, t0, upto):
+        """The leader advances to 57 at t0; the routers repeat 57 every 20 s until upto."""
+        self._adv(t0 - 30, ROUTER, 54)
+        self._adv(t0, ROUTER, 57)
+        t = t0 + 20
+        while t < upto:
+            self._adv(t, self.R2, 57)
+            self._adv(t + 3, self.R3, 57)
+            t += 20
+
+    def test_a_leader_whose_advertisements_went_unheard_is_a_notice_once_its_count_comes_back(self):
+        # 2026-11-30 03:51: an outlet leader's advertisements stopped reaching the
+        # mesh for 69 s; the routers carried 57 throughout, then 60 and 63.
+        t0 = 1_700_000_000.0
+        self._quiet_leader(t0, t0 + 69)
+        self.pipe.periodic(t0 + 65)
+        self.assertEqual(self._events("leader_stalled"), [])
+        self._adv(t0 + 69, self.R2, 60)
+        self._adv(t0 + 69.5, ROUTER, 63)
+        stalled = self._events("leader_stalled")
+        self.assertEqual(len(stalled), 1)
+        rec = stalled[0]
+        self.assertEqual((rec["severity"], rec["id_sequence"], rec["resumed_sequence"], rec["advanced_by"],
+                          rec["kept_counting"], rec["stalled_for_s"], rec["since"]),
+                         ("notice", 57, 60, 3, True, 69, t0))
+        self.assertEqual(rec["ts"], t0 + 69)
+        self.assertIn("kept counting: the sequence came back at 60, 3 ahead of 57", rec["note"])
+        self.assertIn("Its advertisements were missed; the leader did not stall", rec["note"])
+        resumed = self._events("leader_resumed")
+        self.assertEqual(len(resumed), 1)                             # closes the notice's row
+        self.assertTrue(resumed[0]["kept_counting"])
+        self.assertFalse(self.pipe.partition_status()["stalled"])
+        self.pipe.periodic(t0 + 69 + 100)
+        self.assertEqual(len(self._events("leader_stalled")), 1)
+
+    def test_a_leader_whose_count_comes_back_one_step_ahead_had_its_timer_stopped(self):
+        t0 = 1_700_000_000.0
+        self._quiet_leader(t0, t0 + 75)
+        self.pipe.periodic(t0 + 65)
+        self._adv(t0 + 75, ROUTER, 58)
+        rec = self._events("leader_stalled")[0]
+        self.assertEqual((rec["severity"], rec["advanced_by"], rec["kept_counting"], rec["stalled_for_s"]),
+                         ("warning", 1, False, 75))
+        self.assertIn("held the router-id sequence at 57 for 75 s and then moved it one step, to 58: "
+                      "its leader timer stopped and started again", rec["note"])
+        self.assertEqual(len(self._events("leader_resumed")), 1)
+
+    def test_a_stall_cut_short_by_a_partition_change_leaves_the_change_to_say_it(self):
+        t0 = 1_700_000_000.0
+        self._quiet_leader(t0, t0 + 80)
+        self.pipe.periodic(t0 + 65)
+        self.assertTrue(self.pipe.partition_status()["stalled"])
+        self._adv(t0 + 80, self.R2, 12, partition=0x51119999, leader=11)
+        self.pipe.periodic(t0 + 80 + 31)
+        self.assertEqual(self._events("leader_stalled"), [])
+        self.assertEqual(self._events("leader_resumed"), [])
+        self.assertEqual(len(self._events("partition_or_leader_change")), 1)
 
     def test_a_leader_not_heard_at_all_is_called_gone(self):
         t0 = 1_700_000_000.0
@@ -5799,7 +5867,21 @@ class LeaderAndPartitionTest(unittest.TestCase):
         for i in range(1, 5):
             self._adv(t0 + 20 + 2700 + 20 * i, self.R2, 12)
         self.pipe.periodic(t0 + 20 + 2700 + 85)
+        self.assertEqual(self._events("leader_stalled"), [])          # open, not yet warned
+        self._adv(t0 + 20 + 2700 + 100, self.R2, 12)
+        self.pipe.periodic(t0 + 20 + 2700 + 102)
         self.assertEqual(len(self._events("leader_stalled")), 1)
+
+    def test_a_hole_in_the_capture_drops_a_stall_that_had_not_warned_yet(self):
+        t0 = 1_700_000_000.0
+        self._quiet_leader(t0, t0 + 70)
+        self.pipe.periodic(t0 + 65)
+        self.assertTrue(self.pipe.partition_status()["stalled"])
+        # The dongle stalls for ten minutes; when the mesh comes back the leader has moved on.
+        self._adv(t0 + 70 + 600, self.R2, 120)
+        self.assertEqual(self._events("leader_stalled"), [])
+        self.assertEqual(self._events("leader_resumed"), [])
+        self.assertFalse(self.pipe.partition_status()["stalled"])
 
     def test_a_stalled_sequence_is_not_judged_while_the_sniffer_hears_nothing(self):
         t0 = 1_700_000_000.0

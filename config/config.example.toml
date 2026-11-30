@@ -277,13 +277,17 @@ poll_s = 3600                     # 900..86400 seconds; a failed poll retries in
 confirm_s = 300            # 5 min
 
 [partition]
-# The leader bumps the router-id sequence every few seconds while its timers
-# run and every router repeats the newest it has heard. A sequence that has
-# not advanced this long while the mesh is still heard is leader_stalled
-# (warning): the routers give the leader up 120 s after the last advance and
-# each starts a partition of its own, so this lands about a minute before
-# that storm, with the leader named.
+# The leader bumps the router-id sequence about every 10 s while its timers
+# run and every router repeats the newest it has heard; the routers give the
+# leader up 120 s after the last advance and each starts a partition of its
+# own. A sequence that has not advanced for stall_s while the mesh is still
+# heard opens a stall. One still open at warn_s is leader_stalled (warning),
+# about 20 s before that storm, with the leader named. One that ends sooner
+# is judged by how far the sequence moved: two or more steps means the
+# leader kept counting and only its advertisements went unheard (notice);
+# one step means its timer stopped and started again (warning).
 stall_s = 60
+warn_s = 100
 # A change of partition or leader is held this long before it is logged: one
 # change inside the window is partition_or_leader_change, several are one
 # partition_storm (90 warnings in three seconds on 2026-09-22 are one

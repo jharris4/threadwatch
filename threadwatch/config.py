@@ -247,12 +247,17 @@ class Config:
     # elevation is a microwave; a storm building keeps the rate up. 0 pages
     # at the first minute, as before.
     retrans_confirm_s: float = 5 * 60
-    # [partition] the leader bumps the Route64 ID sequence every few seconds
+    # [partition] the leader bumps the Route64 ID sequence about every 10 s
     # and every router repeats the newest it has heard; the routers give the
     # leader up 120 s after the last advance and each starts a partition of
-    # its own. A sequence that has not advanced for stall_s is logged as
-    # leader_stalled (warning), a minute before that storm on 2026-09-22.
+    # its own. A sequence that has not advanced for stall_s opens a stall;
+    # one still open at warn_s is leader_stalled (warning). One that ends
+    # before warn_s is judged by how far the sequence moved: two or more
+    # steps is a leader whose Advertisements went unheard (notice, an
+    # outlet leader on 2026-11-30), one step is a leader timer that
+    # stopped and started again (warning).
     partition_stall_s: float = 60.0
+    partition_warn_s: float = 100.0
     # A partition change is held this long before it is logged: one change
     # inside the window is partition_or_leader_change, several are one
     # partition_storm rather than one warning per flip (90 in three seconds
@@ -379,7 +384,7 @@ SECTIONS: dict[str, frozenset[str] | None] = {
     "ha_availability": frozenset(("enabled", "poll_s", "hold_s", "burst_devices", "burst_window_s",
                                   "burst_hold_s", "rearm_s", "registry_refresh_s")),
     "retransmissions": frozenset(("confirm_s",)),
-    "partition": frozenset(("stall_s", "settle_s")),
+    "partition": frozenset(("stall_s", "warn_s", "settle_s")),
     "rejoins": frozenset(("wave_s", "wave_devices")),
     "srp": frozenset(("refusals", "grace_s")),
     "border_routers": frozenset(("browse_s", "rotation")),
@@ -813,6 +818,10 @@ def load(path: Path | None) -> Config:
                                        partition.get("stall_s", cfg.partition_stall_s))
         if not cfg.partition_stall_s > 0:
             raise ValueError(f"[partition] stall_s must be more than 0 seconds, not {cfg.partition_stall_s:g}")
+        cfg.partition_warn_s = _float("partition", "warn_s", partition.get("warn_s", cfg.partition_warn_s))
+        if cfg.partition_warn_s < cfg.partition_stall_s:
+            raise ValueError(f"[partition] warn_s ({cfg.partition_warn_s:g}) must be at least stall_s "
+                             f"({cfg.partition_stall_s:g})")
         cfg.partition_settle_s = _float("partition", "settle_s",
                                         partition.get("settle_s", cfg.partition_settle_s))
         if cfg.partition_settle_s < 0:

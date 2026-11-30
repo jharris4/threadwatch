@@ -1399,6 +1399,22 @@ class EveryEventKindTest(unittest.TestCase):
                            "partition 12345 leader r3 -> partition 67890 leader r5", 1)] * 2)
         self.assertEqual([e["start"] for e in eps], [T0, T0 + 60])
 
+    def test_a_stall_and_a_missed_advertisement_spell_are_rows_closed_by_leader_resumed(self):
+        lead = {"partition": 12345, "leader_router": 31, "leader": "r31 (Cellar Plug)", "addr": PLUG,
+                "name": "Cellar Plug", "id_sequence": 57, "since": T0 - 69}
+        eps = group_episodes([
+            rec("leader_stalled", "notice", T0, **lead, stalled_for_s=69, resumed_sequence=60, advanced_by=3,
+                kept_counting=True),
+            rec("leader_resumed", "info", T0, **lead, stalled_for_s=69, kept_counting=True),
+            rec("leader_stalled", "warning", T0 + 3600, **lead, stalled_for_s=100),
+            rec("leader_resumed", "info", T0 + 3630, **lead, stalled_for_s=130, kept_counting=False),
+        ])
+        self.assertEqual([(e["kind"], e["severity"], e["title"], e["detail"], e["end"]) for e in eps],
+                         [("partition", "notice", "leader advertisements missed: r31 (Cellar Plug) for 69s",
+                           "no advance heard from sequence 57 for 69s; it kept counting, to 60", T0),
+                          ("partition", "warning", "leader stalled: r31 (Cellar Plug) for 2m",
+                           "sequence 57 stuck for 1m", T0 + 3630)])
+
     def test_storm_snapshot_and_alert_test_rows(self):
         eps = group_episodes([
             rec("phase_locked_storm", "critical", T0, period_s=80.5, onsets=3, baseline_frames_per_window=250.0,

@@ -36,6 +36,9 @@ AQ = "26976e7f7d20964a"
 PLUG = "2a2d355a26ccae5f"
 TV1, TV2 = "b62c32bf669272db", "e6c279e8f0c70298"
 T0 = time.mktime(time.strptime("2026-09-02 12:00", "%Y-%m-%d %H:%M"))
+# Device history keeps a window back from now; the fixtures are read as of
+# the day after T0, or they age out of it as the calendar moves on.
+HISTORY_NOW = T0 + 86400
 
 
 def rec(event, severity, ts, **f):
@@ -316,9 +319,9 @@ class LongEpisodeTest(unittest.TestCase):
         for d in (-1, 1):
             self.log.emit("mle_rejoin_attempt", "notice", T0 + d * 86400, addr=AQ, name="AQ", command="Parent Request")
         self.assertEqual(day_episodes(self.dir, day_of(T0), now=T0 + 2 * 86400), [])
-        self.assertEqual(len(device_history(self.dir, AQ)), 2)
+        self.assertEqual(len(device_history(self.dir, AQ, now=HISTORY_NOW + 86400)), 2)
         self.log.emit("mle_rejoin_attempt", "notice", T0 + 86400 + 600, addr=AQ, name="AQ", command="Child ID Request")
-        rows = device_history(self.dir, AQ)
+        rows = device_history(self.dir, AQ, now=HISTORY_NOW + 86400)
         self.assertEqual([r["count"] for r in rows], [2, 1])
 
 
@@ -734,7 +737,7 @@ class DayViewTest(unittest.TestCase):
         self.assertEqual(cm.exception.candidates, ["Icebox", "Library Apple TV"])
         with self.assertRaises(ValueError):
             names.resolve("nothing like it")
-        kinds = [(e["kind"], e["addr"]) for e in devices_history(self.cfg.events_dir, [TV1, TV2])]
+        kinds = [(e["kind"], e["addr"]) for e in devices_history(self.cfg.events_dir, [TV1, TV2], HISTORY_NOW)]
         self.assertEqual(kinds, [("rejoin", TV2), ("quiet", TV1)])
 
     def test_snapshots_and_storage(self):
@@ -871,10 +874,17 @@ class DayViewTest(unittest.TestCase):
         self.assertIn('<p class="empty">no children seen</p>', web.Site(self.cfg).device_page("Bunk Room AQ"))
 
     def test_device_history_is_newest_first(self):
-        kinds = [e["kind"] for e in device_history(self.cfg.events_dir, AQ)]
+        kinds = [e["kind"] for e in device_history(self.cfg.events_dir, AQ, now=HISTORY_NOW)]
         self.assertEqual(kinds, ["retransmissions", "quiet"])
 
     def test_pages_and_json_render(self):
+        # The pages run on the real clock; only their device history is read
+        # as of the fixtures' day.
+        from threadwatch.review import devices_history
+        history = mock.patch.object(web, "devices_history",
+                                    lambda events_dir, addrs, now=None: devices_history(events_dir, addrs, HISTORY_NOW))
+        history.start()
+        self.addCleanup(history.stop)
         httpd = make_server(self.cfg, "127.0.0.1", 0)
         threading.Thread(target=httpd.serve_forever, args=(POLL_S,), daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_port}"

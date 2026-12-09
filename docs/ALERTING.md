@@ -91,7 +91,7 @@ pages (docs/REVIEW.md) are the way to read them back. Fields common to all: `ts`
 | `key_lag_census` | info | `sequence`, `mesh_generation`, `counts` (devices per generation, fresh ones only), `behind_parent_1`, `behind_parent_2plus`, `routers_behind` (each: `name`, `addr`, `generation`, `lag`, and `parent` / `parent_generation` or `mesh_generation`), `unknown` (no fresh frame: not judged), `suspects` (the observation's first sender, then every device whose first frame on the new generation came while its parent was still fresh on the old one, entries as in `key_sequence_advanced`), `note`; `[keys] census_delay_s` after each advance |
 | `key_lag` | warning for a child, critical for a router; notice when `episode` > 1 (reopened within `[keys] rearm_s`) | `addr`, `name`, `role`, `generation`, `parent`, `parent_addr`, `parent_generation` (a child) or `mesh_generation` (a router), `lag`, `since`, `lagged_for_s`, `rssi_dbm`, `reception`, `polls_acked`, `episode`, `since_previous_s`, `note` |
 | `key_lag_cleared` | info | `addr`, `name`, `role`, `generation`, `parent`, `parent_addr`, `parent_generation` or `mesh_generation`, `since`, `lagged_for_s`, `rejoined`, `rejoin_ts`, `note`; only after a `key_lag` went out |
-| `key_stranding_forecast` | warning | `sequence` (the number that strands), `at`, `started_by`, `two_behind` (the sleepy children), `later` (children first left two behind by a later number in the forecast), `pulls` (each child: `from` / `until` where a battery pull keeps it from being two behind, else `parent_behind` or `again` / `at`, the number that strands it after any pull), `power_cycle` (`units`, `from`, `until`, or null), `why` (`first forecast`, `changed`, `power-cycle window open`), `note`. See "Key guard forecast" below |
+| `key_stranding_forecast` | warning, or notice for a change that leaves the advice as it was and for a warning held overnight | `sequence` (the number that strands), `at`, `started_by`, `two_behind` (the sleepy children), `later` (children first left two behind by a later number in the forecast), `pulls` (each child: `from` / `until` where a battery pull keeps it from being two behind, else `parent_behind` or `again` / `at`, the number that strands it after any pull), `power_cycle` (`units`, `from`, `until`, or null), `why` (`first forecast`, `changed`, `power-cycle window open`; at notice also `updated` and `forecast again`), `held_until` (held overnight only), `note`. See "Key guard forecast" below |
 | `key_stranding_cleared` | info | `sequence`, `note`: no sleepy child is forecast two behind any more. Not sent when the stranding came true |
 | `key_forecast_check` | info | `name`, `sequence`, `switches` (each `name`, `old`, `new`, `at` (first seen on the new key), `unheard_from` (for a switch first seen after a gap, the last frame on the old key: it came somewhere in between; else null), `forecast_at`, `kind`: `as forecast`, `late`, `early`, `not forecast`, `at a boot` or `not seen`), `note`. One per new number, one for the rest of each hourly pass |
 | `key_switch_unforecast` | notice | `name` (when one), `switches` as above, `note`: a switch taken early or with no forecast, on a device whose stack is known |
@@ -980,10 +980,30 @@ The model, per stack:
   it never follows a number, and its own rotations start none. `/keys` lists
   such a child.
 
-The notice goes out when the forecast first leaves a child two behind, again
-when its answer changes, again when its power-cycle window opens, and
-`key_stranding_cleared` once nothing is forecast two behind any more because
-the forecast changed (a boot, a remedy taken). When the stranding has come
+The notice goes out as a warning when the forecast first leaves a child two
+behind, again when its advice changes, and again when its power-cycle window
+opens. The advice changes, against the last warning sent, when the number
+differs; when the units to power-cycle differ, or a power cycle appears or
+goes; when either end of the power-cycle window moves by more than 12 h;
+when the set of children a battery pull helps differs; when the stranding
+comes more than 24 h earlier; or, where no power cycle prevents it, when a
+child is newly left two behind. Anything else (the stranding moving later,
+as it does each time the unit that starts the number reboots; another
+starter; the children shuffling) is logged at notice with `why` `updated`,
+and does not page. Each check is against the last warning sent, so small
+moves add up: a stranding that creeps earlier pages once it is more than
+24 h earlier than the one sent. A notice that clears and comes back with
+the same advice is logged as `forecast again`; the last warning sent is
+forgotten once its stranding time has passed.
+
+Between 22:00 and 07:00 local time a warning waits for 07:00, logged once
+at notice with `held_until`, unless the stranding or the end of a window it
+names comes before 10:00 that morning. The pass after 07:00 sends it if the
+advice is still new then. `QUIET_HOURS` and `URGENT_H` in `keynotice.py` set
+the hours.
+
+`key_stranding_cleared` goes out once nothing is forecast two behind any
+more because the forecast changed (a boot, a remedy taken). When the stranding has come
 instead, so that a child the notice named is two behind now, the notice is
 dropped without an event: `key_lag` reports the child. While an own rotation
 that fell due in the last 2 h 15 min is not on record, the notice is left as

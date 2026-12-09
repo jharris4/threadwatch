@@ -16,8 +16,13 @@ forecast shows would prevent it, tested as hypothetical boots:
   is left two behind, and only the units that whole stretch needs (fewer
   units never for a later or a shorter one); never a unit that would be
   ahead of its parent at the time.
-It goes out when first seen, when its answer changes, and when the power
-cycle's stretch opens; key_stranding_cleared when no child is forecast two
+It goes out (warning) when first seen, when its advice changes (alike()),
+and when the power cycle's stretch opens; any other change is logged at
+notice, compared each time with the last one sent, so small moves add up.
+A notice that clears and comes back with the same advice is not sent again.
+Between QUIET_HOURS a warning waits for the morning (logged at notice when
+it is held) unless a time it names falls before URGENT_H that morning.
+key_stranding_cleared when no child is forecast two
 behind any more, unless that is because a child it named is two behind now
 (the notice is then dropped without a word: key_lag has the child). While an own rotation that fell due in the last
 LAG_S + GRACE_S is not on record, none of that happens: the forecast has
@@ -36,6 +41,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from datetime import datetime, timedelta
 
 from . import keyforecast as kf
 from .journal import BOOT_MARGIN_S
@@ -48,6 +54,10 @@ TOL_S = 15 * 60      # a switch this close to its forecast time is as forecast
 LAG_S = 75 * 60      # a switch is graded this long after it
 GRACE_S = HOUR       # a forecast switch not seen this long after its time is reported missing
 SAME_S = HOUR        # a notice whose times move less than this has not changed
+WINDOW_S = 12 * HOUR  # a power-cycle stretch whose ends move less than this gives the same advice
+EARLIER_S = 24 * HOUR  # a stranding brought forward less than this gives the same advice
+QUIET_HOURS = (22, 7)  # local hours: a warning that is not urgent waits for the second; None: never
+URGENT_H = 10        # a warning naming a time before this hour of the next morning goes out at night
 WHERE = "See /keys, and {} in docs/ALERTING.md."
 
 
@@ -226,6 +236,45 @@ def same(a: dict, b: dict, now: float) -> bool:
                  and abs(ca["until"] - cb["until"]) <= SAME_S))
 
 
+def alike(sent: dict, cur: dict, now: float) -> bool:
+    """Whether a notice gives the same advice as the last one sent: the
+    same number, the same battery pulls that help, the same units to
+    power-cycle (or none in both) with ends within WINDOW_S, and a
+    stranding no more than EARLIER_S earlier. A stranding that moves later,
+    another starter, and the children the number strands changing are not
+    news, but for new children where no power cycle prevents it. An open
+    window's start is not compared once both starts are past (same())."""
+    ca, cb = sent["power_cycle"], cur["power_cycle"]
+    return (sent["sequence"] == cur["sequence"] and cur["at"] >= sent["at"] - EARLIER_S
+            and sorted(c for c, p in sent["pulls"].items() if "from" in p)
+            == sorted(c for c, p in cur["pulls"].items() if "from" in p)
+            and (ca is None) == (cb is None)
+            and (cb is not None or set(cur["two_behind"]) <= set(sent["two_behind"]))
+            and (ca is None or ca["units"] == cb["units"]
+                 and (abs(ca["from"] - cb["from"]) <= WINDOW_S or max(ca["from"], cb["from"]) <= now)
+                 and abs(ca["until"] - cb["until"]) <= WINDOW_S))
+
+
+def held_until(n: dict, now: float) -> float | None:
+    """When a warning about ``n`` sent at ``now`` waits for: the end of
+    QUIET_HOURS, if ``now`` is inside them and nothing the notice names (the
+    stranding, the end of a power-cycle or pull window) comes before
+    URGENT_H that morning; else None, it goes now."""
+    if QUIET_HOURS is None:
+        return None
+    start, end = QUIET_HOURS
+    t = datetime.fromtimestamp(now)
+    if end <= t.hour < start:
+        return None
+    morning = t.replace(hour=end, minute=0, second=0, microsecond=0)
+    if t.hour >= start:
+        morning = (t + timedelta(days=1)).replace(hour=end, minute=0, second=0, microsecond=0)
+    by = morning.replace(hour=URGENT_H).timestamp()
+    c = n["power_cycle"]
+    ends = [n["at"]] + ([c["until"]] if c else []) + [p["until"] for p in n["pulls"].values() if "until" in p]
+    return None if min(ends) < by else morning.timestamp()
+
+
 def grade(state: dict, devs, now: float) -> list[dict]:
     """Each switch recorded since the last pass, up to LAG_S ago, against
     the ledger of forecast switches (the one that starts a number also
@@ -316,6 +365,7 @@ def run(state: dict | None, devs, now: float, cache=None):
     holds the last notice for the same devices, since the remedy search
     takes some hundred forecasts."""
     state = {"ledger": {}, "numbers": {}, "cursor": now, "notice": None, **(state or {})}
+    state.setdefault("sent", state["notice"])     # the last notice sent, kept through a clear
     fc = kf.forecast(devs, now)
     events = check_events(grade(state, devs, now))
     # Who starts each new number, and when, as last forecast before the
@@ -374,6 +424,8 @@ def run(state: dict | None, devs, now: float, cache=None):
             old["at"] <= now or old["power_cycle"] is not None and old["power_cycle"]["until"] < now):
         cache = (key, notice(devs, now, fc))
     cur, prev = cache[1], state["notice"]
+    sent = state["sent"] if state["sent"] is not None and state["sent"]["at"] > now else None
+    state["sent"] = sent
     if cur is None and prev is not None:
         # Nothing forecast because the forecast changed is cleared. Nothing
         # forecast because the stranding has come (a child of the notice
@@ -386,11 +438,27 @@ def run(state: dict | None, devs, now: float, cache=None):
                         f"{_d(prev['at'])} was)"}))
         state["notice"] = None
     elif cur is not None:
+        # The phone hears of a new answer and of the window opening, each
+        # against the last notice sent; anything else that changed since the
+        # last one logged is logged at notice.
         opened = cur["power_cycle"] is not None and cur["power_cycle"]["from"] <= now <= cur["power_cycle"]["until"]
+        news = sent is None or not alike(sent, cur, now)
         changed = prev is None or not same(prev, cur, now)
-        if changed or opened and not prev.get("window_sent"):
-            why = "first forecast" if prev is None else "changed" if changed else "power-cycle window open"
-            events.append(("key_stranding_forecast", "warning", {"name": None, **cur, "why": why,
-                                                                 "note": note(cur, now)}))
-            state["notice"] = {**cur, "window_sent": opened}    # what later passes compare with: the one sent
+        if news or opened and not sent.get("window_sent"):
+            why = "first forecast" if sent is None else "changed" if news else "power-cycle window open"
+            wait = held_until(cur, now)
+            if wait is None:
+                events.append(("key_stranding_forecast", "warning", {"name": None, **cur, "why": why,
+                                                                     "note": note(cur, now)}))
+                state["notice"] = state["sent"] = {**cur, "window_sent": opened}    # what later passes compare with
+            elif changed or not prev.get("held_until"):
+                events.append(("key_stranding_forecast", "notice", {
+                    "name": None, **cur, "why": why, "held_until": wait,
+                    "note": f"Held until {_d(wait, '%H:%M')}: " + note(cur, now)}))
+                state["notice"] = {**cur, "held_until": wait}
+        elif changed:
+            events.append(("key_stranding_forecast", "notice", {
+                "name": None, **cur, "why": "forecast again" if prev is None else "updated",
+                "note": note(cur, now)}))
+            state["notice"] = {**cur}
     return state, events, cache

@@ -4,6 +4,8 @@ one small mesh per rule."""
 import json
 import sys
 import unittest
+from datetime import datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -174,6 +176,10 @@ class NoticeTest(unittest.TestCase):
 
 
 class NoticeFiringTest(unittest.TestCase):
+    def setUp(self):        # T is 03:00 local on the Mac: these are not about the quiet hours
+        quiet, kn.QUIET_HOURS = kn.QUIET_HOURS, None
+        self.addCleanup(setattr, kn, "QUIET_HOURS", quiet)
+
     def fired(self, events):
         return [(e, f.get("why")) for e, sev, f in events if e.startswith("key_stranding")]
 
@@ -286,6 +292,128 @@ class NoticeFiringTest(unittest.TestCase):
         self.assertIsNone(kn.notice(cycled, T + 2 * HOUR))
         state, events, cache = kn.run(json.loads(json.dumps(before)), cycled, T + 2 * HOUR)
         self.assertEqual(self.fired(events), [("key_stranding_cleared", None)])
+
+
+def advice(**kw):
+    """A notice as notice() gives it: 94 from Loft at T + 400 h strands A and B; power-cycling U from T + 300 h
+    to T + 380 h prevents it."""
+    return {"sequence": 94, "at": T + 400 * HOUR, "started_by": "Loft", "two_behind": ["A", "B"], "later": 3,
+            "pulls": {"A": {"parent_behind": True}, "B": {"again": 95, "at": T + 900 * HOUR}},
+            "power_cycle": {"units": ["U"], "from": T + 300 * HOUR, "until": T + 380 * HOUR}, **kw}
+
+
+class AdviceTest(unittest.TestCase):
+    def test_the_same_advice_survives_what_does_not_change_what_to_do(self):
+        a, now = advice(), T
+        cycle = a["power_cycle"]
+        for label, b in (("later by days", advice(at=a["at"] + 150 * HOUR)),
+                         ("earlier by a day at most", advice(at=a["at"] - 24 * HOUR)),
+                         ("another starter", advice(started_by="Attic", at=a["at"] + 2 * HOUR)),
+                         ("other children", advice(two_behind=["A", "C"], later=9)),
+                         ("window ends within 12 h", advice(power_cycle={**cycle, "from": cycle["from"] + 11 * HOUR,
+                                                                         "until": cycle["until"] - 11 * HOUR}))):
+            with self.subTest(label):
+                self.assertTrue(kn.alike(a, b, now))
+                self.assertFalse(kn.same(a, b, now))
+
+    def test_new_advice(self):
+        a, now = advice(), T
+        cycle = a["power_cycle"]
+        for label, b in (("another number", advice(sequence=95)),
+                         ("earlier by more than a day", advice(at=a["at"] - 25 * HOUR)),
+                         ("other units", advice(power_cycle={**cycle, "units": ["U", "V"]})),
+                         ("no power cycle any more", advice(power_cycle=None)),
+                         ("window closes 13 h earlier",
+                          advice(power_cycle={**cycle, "until": cycle["until"] - 13 * HOUR})),
+                         ("window opens 13 h later", advice(power_cycle={**cycle, "from": cycle["from"] + 13 * HOUR})),
+                         ("a pull helps", advice(pulls={**a["pulls"], "A": {"from": T, "until": T + HOUR}}))):
+            with self.subTest(label):
+                self.assertFalse(kn.alike(a, b, now))
+        # With no power cycle to name, a child newly left two behind is news; one fewer is not.
+        none = advice(power_cycle=None)
+        self.assertFalse(kn.alike(none, advice(power_cycle=None, two_behind=["A", "B", "C"]), now))
+        self.assertTrue(kn.alike(none, advice(power_cycle=None, two_behind=["A"]), now))
+        # An open window searched again starts at the time of the search.
+        self.assertTrue(kn.alike(a, advice(power_cycle={**cycle, "from": T + 350 * HOUR}), T + 351 * HOUR))
+
+
+class AdviceFiringTest(unittest.TestCase):
+    """run() with the notice scripted, on a mesh whose forecast does strand a child (so the notice is asked for)."""
+    def setUp(self):
+        real, self.script = kn.notice, []
+        kn.notice = lambda devs, now, fc=None: self.script.pop(0)
+        self.addCleanup(setattr, kn, "notice", real)
+
+    def run_(self, state, now, n):
+        self.script.append(n)
+        state, events, _cache = kn.run(json.loads(json.dumps(state)) if state else None, mesh(), now)
+        return state, [(e, sev, f.get("why")) for e, sev, f in events if e.startswith("key_stranding")], events
+
+    def daytime(self):
+        quiet, kn.QUIET_HOURS = kn.QUIET_HOURS, None
+        self.addCleanup(setattr, kn, "QUIET_HOURS", quiet)
+
+    def test_small_moves_are_logged_and_add_up_against_the_one_sent(self):
+        self.daytime()
+        a = advice()
+        state, fired, _ = self.run_(None, T, a)
+        self.assertEqual(fired, [("key_stranding_forecast", "warning", "first forecast")])
+        # A day later each pass (a reboot that books the starter's number again): logged, not sent.
+        state, fired, _ = self.run_(state, T + HOUR, advice(at=a["at"] + 24 * HOUR, started_by="Porch"))
+        self.assertEqual(fired, [("key_stranding_forecast", "notice", "updated")])
+        state, fired, _ = self.run_(state, T + 2 * HOUR, advice(at=a["at"] + 24 * HOUR, started_by="Porch"))
+        self.assertEqual(fired, [])
+        # Back 20 h, then 25 h before the one sent: only the second is news.
+        state, fired, _ = self.run_(state, T + 3 * HOUR, advice(at=a["at"] - 20 * HOUR))
+        self.assertEqual(fired, [("key_stranding_forecast", "notice", "updated")])
+        state, fired, _ = self.run_(state, T + 4 * HOUR, advice(at=a["at"] - 25 * HOUR))
+        self.assertEqual(fired, [("key_stranding_forecast", "warning", "changed")])
+        self.assertEqual(state["sent"]["at"], a["at"] - 25 * HOUR)
+
+    def test_a_notice_that_clears_and_comes_back_the_same_is_not_sent_again(self):
+        self.daytime()
+        a = advice()
+        state, fired, _ = self.run_(None, T, a)
+        state, fired, _ = self.run_(state, T + HOUR, None)
+        self.assertEqual(fired, [("key_stranding_cleared", "info", None)])
+        state, fired, _ = self.run_(state, T + 2 * HOUR, advice(at=a["at"] + 30 * HOUR))
+        self.assertEqual(fired, [("key_stranding_forecast", "notice", "forecast again")])
+        # Once its stranding time has passed, the one sent says nothing about the next.
+        state, fired, _ = self.run_(state, a["at"] + 31 * HOUR, None)
+        state, fired, _ = self.run_(state, a["at"] + 32 * HOUR, advice(sequence=95, at=a["at"] + 600 * HOUR,
+                                                                    power_cycle=None))
+        self.assertEqual(fired, [("key_stranding_forecast", "warning", "first forecast")])
+
+    def test_the_window_opening_is_sent_once(self):
+        self.daytime()
+        a = advice()
+        state, fired, _ = self.run_(None, T, a)
+        opened = a["power_cycle"]["from"] + HOUR
+        state, fired, _ = self.run_(state, opened, a)
+        self.assertEqual(fired, [("key_stranding_forecast", "warning", "power-cycle window open")])
+        state, fired, _ = self.run_(state, opened + HOUR, advice(at=a["at"] + 5 * HOUR))
+        self.assertEqual(fired, [("key_stranding_forecast", "notice", "updated")])
+
+    def test_quiet_hours_hold_a_warning_until_morning_unless_it_cannot_wait(self):
+        day = datetime.fromtimestamp(T).date()
+        at = lambda h, d=0: datetime.combine(day + timedelta(days=d), dtime(h)).timestamp()
+        a = advice(at=at(12, 20), power_cycle={"units": ["U"], "from": at(12, 10), "until": at(12, 15)})
+        state, fired, events = self.run_(None, at(23), a)
+        self.assertEqual(fired, [("key_stranding_forecast", "notice", "first forecast")])
+        self.assertEqual(events[-1][2]["held_until"], at(7, 1))
+        self.assertTrue(events[-1][2]["note"].startswith("Held until 07:00: 94 from Loft"))
+        state, fired, _ = self.run_(state, at(2, 1), a)
+        self.assertEqual(fired, [])
+        state, fired, _ = self.run_(state, at(7, 1) + 60, a)
+        self.assertEqual(fired, [("key_stranding_forecast", "warning", "first forecast")])
+        # A window that closes before 10:00 goes out at once, at 05:00 as at 23:00.
+        soon = advice(at=at(12, 20), power_cycle={"units": ["U"], "from": at(12), "until": at(9, 1) + 59 * 60})
+        for now in (at(23), at(5, 1)):
+            with self.subTest(hour=datetime.fromtimestamp(now).hour):
+                self.assertEqual(self.run_(None, now, soon)[1],
+                                 [("key_stranding_forecast", "warning", "first forecast")])
+        self.assertIsNone(kn.held_until(soon, at(21)))
+        self.assertEqual(kn.held_until(a, at(6, 1)), at(7, 1))
 
 
 class ChecksTest(unittest.TestCase):

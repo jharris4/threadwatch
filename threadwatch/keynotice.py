@@ -15,10 +15,17 @@ forecast shows would prevent it, tested as hypothetical boots:
   since their last boot), all together, with the stretch in which nothing
   is left two behind, and only the units that whole stretch needs (fewer
   units never for a later or a shorter one); never a unit that would be
-  ahead of its parent at the time.
+  ahead of its parent at the time;
+- where no such power cycle prevents it, one that puts it off (_defer()): the
+  old-logic units that start the numbers that strand, until nothing is two
+  behind for DEFER_S more, and when the same units then need a second round.
 It goes out (warning) when first seen, when its advice changes (alike()),
-and when the power cycle's stretch opens; any other change is logged at
-notice, compared each time with the last one sent, so small moves add up.
+when the power cycle's stretch opens, and CALLS_H before that stretch ends,
+each call moved back out of the quiet hours. A stretch that ends with a
+unit not restarted is said to be missed in the next warning. The title and
+the note's first words are what to do and by when. Any other change is
+logged at notice, compared each time with the last one sent, so small moves
+add up.
 A notice that clears and comes back with the same advice is not sent again.
 Between QUIET_HOURS a warning waits for the morning (logged at notice when
 it is held) unless a time it names falls before URGENT_H that morning.
@@ -57,7 +64,11 @@ SAME_S = HOUR        # a notice whose times move less than this has not changed
 WINDOW_S = 12 * HOUR  # a power-cycle stretch whose ends move less than this gives the same advice
 EARLIER_S = 24 * HOUR  # a stranding brought forward less than this gives the same advice
 QUIET_HOURS = (22, 7)  # local hours: a warning that is not urgent waits for the second; None: never
+CALLS_H = (24, 4)    # a warning this long before a power-cycle stretch ends: the reminder, then the last chance
+DEFER_S = 7 * 24 * HOUR  # a power cycle that only puts a stranding off has to put it off this long
+LATER_S = 24 * HOUR  # and a unit is added to it only where that puts it off this much longer
 URGENT_H = 10        # a warning naming a time before this hour of the next morning goes out at night
+CLOSING, MISSED = "power-cycle window closing", "power-cycle window missed"
 WHERE = "See /keys, and {} in docs/ALERTING.md."
 
 
@@ -67,6 +78,14 @@ def _d(ts, fmt="%m-%d %H:%M"):
 
 def _s(ts):
     return _d(ts, "%m-%d %H:%M:%S")
+
+
+def _day(ts):
+    return _d(ts, "%a %m-%d %H:%M")
+
+
+def _names(units):
+    return units[0] if len(units) == 1 else ", ".join(units[:-1]) + " and " + units[-1]
 
 
 def _by(delta):
@@ -96,14 +115,21 @@ def _when(r, fmt=_s):
     return fmt(r["at"]) if r["unheard_from"] is None else f"between {fmt(_lo(r))} and {fmt(r['at'])}"
 
 
-def _search(devs, now, fc, until, subjects, cycle):
+def _next(fc, now):
+    """The first stranding still to come."""
+    return next((x for x in fc.stranded if x.ts > now), None)
+
+
+def _search(devs, now, fc, until, subjects, cycle, done=(), before=float("inf")):
     """For each subject (names booted together), the first stretch of
     [now, until) in which booting it leaves nothing it is watched for two
     behind: a cycle anything in the forecast, a pull its own child (a
     child already two behind at ``now`` is key_lag's, not counted). One
     forecast tests every subject at once (a pulled child moves nobody
     else), every STEP_S and either side of each switch in the forecast
-    (where a stretch starts or ends), then halving to EDGE_S at each edge."""
+    (where a stretch starts or ends), then halving to EDGE_S at each edge.
+    ``fc`` is the forecast with the boots in ``done``, which every test has
+    too; a child two behind from ``before`` on does not count."""
     parent = {d.name: d.parent for d in devs}
 
     def fit(s, t):          # a cycle never boots a unit ahead of its parent; a pull needs the parent ahead
@@ -115,8 +141,8 @@ def _search(devs, now, fc, until, subjects, cycle):
         at = {s: t for s, t in at.items() if fit(s, t)}
         if not at:
             return set()
-        stranded = {x.name for x in kf.forecast(devs, now, [(n, t) for s, t in at.items() for n in s]).stranded
-                    if x.ts > now}
+        boots = [*done, *((n, t) for s, t in at.items() for n in s)]
+        stranded = {x.name for x in kf.forecast(devs, now, boots).stranded if now < x.ts < before}
         return {s for s in at if not (stranded if cycle else stranded & set(s))}
 
     grid = sorted({now + i * STEP_S for i in range(int((until - now) // STEP_S) + 1)}
@@ -142,6 +168,46 @@ def _search(devs, now, fc, until, subjects, cycle):
                 g, b = pairs[s][side]
                 pairs[s][side] = (m, b) if s in ok else (g, m)
     return {s: (p[0][0], p[1][0]) for s, p in pairs.items()}, grid, fit
+
+
+def _defer(devs, now, fc, first) -> dict | None:
+    """The power cycle that puts the stranding ``first`` off by DEFER_S or
+    more, for when none prevents it for good. From one time a day until the
+    stranding, the first at which it works: the unit that starts the number
+    that strands is cycled, then the unit that starts the next one that
+    does, and so on, for as long as that moves the next stranding later by
+    LATER_S or more. ``to`` is when a child is next two behind after it (None: not in the forecast),
+    ``again`` the stretch in which cycling the same units once more leaves
+    nothing two behind (None: none found). Only old-logic units, and none
+    ahead of its parent, as for a cycle."""
+    parent = {d.name: d.parent for d in devs}
+    goal = first.ts + DEFER_S
+
+    def starters(t):
+        keys, units, best = fc.keys(t), [], None
+        while True:
+            got = kf.forecast(devs, now, [(n, t) for n in units])
+            x = _next(got, now)
+            clear = x.ts if x else got.end if got.cut else float("inf")      # nothing two behind until then
+            if units and clear >= (best[0] + LATER_S if best else goal):
+                best = (clear, tuple(sorted(units)))
+            n = x and next((s.name for s in got.numbers if s.new == x.parent_key and s.ts > t), None)
+            if n is None or n in units or fc.guards[n].stack != "old" \
+                    or parent[n] in keys and keys[n] > keys[parent[n]]:
+                return best and best[1]
+            units.append(n)
+
+    times = [now + i * 24 * HOUR for i in range(int((first.ts - now) // (24 * HOUR)) + 1)] + [first.ts - EDGE_S]
+    units = next((u for t in times if t >= now and (u := starters(t))), None)
+    window = units and _search(devs, now, fc, first.ts, [units], cycle=True, before=goal)[0].get(units)
+    if not window:
+        return None
+    done = [(n, window[0]) for n in units]
+    after = kf.forecast(devs, now, done)
+    x = _next(after, now)
+    again = x and _search(devs, now, after, x.ts, [units], cycle=True, done=done)[0].get(units)
+    return {"units": list(units), "from": window[0], "until": window[1], "to": x and x.ts,
+            "again": {"from": again[0], "until": again[1]} if again else None}
 
 
 def notice(devs, now, fc=None) -> dict | None:
@@ -190,34 +256,66 @@ def notice(devs, now, fc=None) -> dict | None:
             cycle = {"units": list(need), "from": start, "until": end}
     return {"sequence": first.parent_key, "at": first.ts, "started_by": starter, "two_behind": kids,
             "later": len({x.name for x in future if x.parent_key != first.parent_key} - set(kids)), "pulls": pulls,
-            "power_cycle": cycle}
+            "power_cycle": cycle, "defer": None if cycle else _defer(devs, now, fc, first)}
 
 
-def note(n: dict, now: float) -> str:
-    kids, pulls = n["two_behind"], n["pulls"]
-    text = (f"{n['sequence']}" + (f" from {n['started_by']}" if n["started_by"] else "")
-            + f" on {_d(n['at'])} leaves {len(kids)} sleepy children two behind"
-            + (f", and {n['later']} more later in the forecast" if n["later"] else "") + ". ")
-    helped = [c for c in kids if "from" in pulls[c]]
+def action(n: dict | None) -> dict | None:
+    """The power cycle a notice asks for: the one that prevents the
+    stranding, else the one that puts it off."""
+    return n and (n["power_cycle"] or n.get("defer"))
+
+
+def title(n: dict, now: float, missed: dict | None = None, why: str = "") -> str:
+    """What to do and by when, for a phone's lock screen."""
+    c, helped = action(n), sum("from" in p for p in n["pulls"].values())
+    if c:
+        what = c["units"][0] if len(c["units"]) == 1 else f"{len(c['units'])} devices"
+        if c["from"] > now:
+            return f"Not yet: power-cycle {what} from {_day(c['from'])} to {_day(c['until'])}"
+        lead = "Last chance: p" if calls(c, now) == len(CALLS_H) else "Reminder: p" if why == CLOSING else "P"
+        return f"{lead}ower-cycle {what} by {_day(c['until'])}"
+    kids = len(n["two_behind"])
+    text = (f"Battery pulls can save {helped} of {kids} from key {n['sequence']}" if helped
+            else f"Key {n['sequence']} cuts off {kids} device{'' if kids == 1 else 's'}") + f" {_day(n['at'])}"
+    return ("Power-cycle window missed. " if missed else "") + text
+
+
+def note(n: dict, now: float, missed: dict | None = None) -> str:
+    kids, pulls, c = n["two_behind"], n["pulls"], action(n)
+    text = ""
+    if missed:
+        left = _names(missed["left"])
+        text += (f"The window to power-cycle {left} closed {_day(missed['until'])} with no restart on record in it. "
+                 if missed["until"] <= now else
+                 f"The window to power-cycle {left}, forecast to stay open until {_day(missed['until'])}, is gone. ")
+    if c:
+        text += f"Power-cycle {_names(c['units'])} " + (
+            f"by {_day(c['until'])} (open now). " if c["from"] <= now <= c["until"]
+            else f"between {_day(c['from'])} and {_day(c['until'])}, not before. ")
+        if n["power_cycle"] or c["to"] is None:
+            text += "That prevents this in the forecast: "
+        else:
+            text += f"That only buys time, until about {_day(c['to'])}: the same units then need a second round" \
+                + (f", about {_day(c['again']['from'])} to {_day(c['again']['until'])}" if c["again"] else "") \
+                + ". Without it: "
+    text += (f"{n['sequence']}" + (f" from {n['started_by']}" if n["started_by"] else "")
+             + f" on {_d(n['at'])} leaves {len(kids)} sleepy children two behind"
+             + (f", and {n['later']} more later in the forecast" if n["later"] else "") + ". ")
+    helped = [k for k in kids if "from" in pulls[k]]
     if helped:
         text += (f"A battery pull helps {len(helped)}: " + ", ".join(
-            f"{c} ({_d(pulls[c]['from'])} to {_d(pulls[c]['until'])})" for c in helped) + ". ")
-    behind = sum("parent_behind" in pulls[c] for c in kids)
+            f"{k} ({_d(pulls[k]['from'])} to {_d(pulls[k]['until'])})" for k in helped) + ". ")
+    behind = sum("parent_behind" in pulls[k] for k in kids)
     why = [f"{behind} {'has a parent' if behind == 1 else 'have parents'} never ahead of them before then, so a "
            f"pull lifts nothing"] if behind else []
-    again = Counter((pulls[c]["again"], pulls[c]["at"]) for c in kids if "again" in pulls[c])
+    again = Counter((pulls[k]["again"], pulls[k]["at"]) for k in kids if "again" in pulls[k])
     why += [f"{k} {'is' if k == 1 else 'are'} two behind again at {seq} on {_d(at)} after any pull"
             for (seq, at), k in sorted(again.items())]
     if why:
         text += ("The others cannot be helped by a pull: " if helped else "Battery pulls cannot help: ") \
             + "; ".join(why) + ". "
-    c = n["power_cycle"]
-    if c:
-        names = c["units"][0] if len(c["units"]) == 1 else ", ".join(c["units"][:-1]) + " and " + c["units"][-1]
-        text += (f"Power-cycling {names} between {_d(c['from'])} and {_d(c['until'])} prevents it in the forecast"
-                 + (" (open now)" if c["from"] <= now <= c["until"] else "") + ". ")
-    else:
-        text += "No power cycle the forecast tried prevents it. "
+    if not c:
+        text += "No power cycle the forecast tried prevents it or puts it off. "
     return text + WHERE.format("key_stranding_forecast")
 
 
@@ -225,12 +323,12 @@ def same(a: dict, b: dict, now: float) -> bool:
     """Whether two notices say the same thing, times within SAME_S. A
     window that has opened is searched from the time of the search, so
     its start is not compared once both starts are past."""
-    ca, cb = a["power_cycle"], b["power_cycle"]
+    ca, cb = action(a), action(b)
     return (a["sequence"] == b["sequence"] and abs(a["at"] - b["at"]) <= SAME_S
             and a["two_behind"] == b["two_behind"]
             and sorted(c for c, p in a["pulls"].items() if "from" in p)
             == sorted(c for c, p in b["pulls"].items() if "from" in p)
-            and (ca is None) == (cb is None)
+            and (ca is None) == (cb is None) and (a["power_cycle"] is None) == (b["power_cycle"] is None)
             and (ca is None or ca["units"] == cb["units"]
                  and (abs(ca["from"] - cb["from"]) <= SAME_S or max(ca["from"], cb["from"]) <= now)
                  and abs(ca["until"] - cb["until"]) <= SAME_S))
@@ -239,16 +337,17 @@ def same(a: dict, b: dict, now: float) -> bool:
 def alike(sent: dict, cur: dict, now: float) -> bool:
     """Whether a notice gives the same advice as the last one sent: the
     same number, the same battery pulls that help, the same units to
-    power-cycle (or none in both) with ends within WINDOW_S, and a
+    power-cycle (or none in both), to the same end (preventing it or putting
+    it off), with ends within WINDOW_S, and a
     stranding no more than EARLIER_S earlier. A stranding that moves later,
     another starter, and the children the number strands changing are not
     news, but for new children where no power cycle prevents it. An open
     window's start is not compared once both starts are past (same())."""
-    ca, cb = sent["power_cycle"], cur["power_cycle"]
+    ca, cb = action(sent), action(cur)
     return (sent["sequence"] == cur["sequence"] and cur["at"] >= sent["at"] - EARLIER_S
             and sorted(c for c, p in sent["pulls"].items() if "from" in p)
             == sorted(c for c, p in cur["pulls"].items() if "from" in p)
-            and (ca is None) == (cb is None)
+            and (ca is None) == (cb is None) and (sent["power_cycle"] is None) == (cur["power_cycle"] is None)
             and (cb is not None or set(cur["two_behind"]) <= set(sent["two_behind"]))
             and (ca is None or ca["units"] == cb["units"]
                  and (abs(ca["from"] - cb["from"]) <= WINDOW_S or max(ca["from"], cb["from"]) <= now)
@@ -270,9 +369,41 @@ def held_until(n: dict, now: float) -> float | None:
     if t.hour >= start:
         morning = (t + timedelta(days=1)).replace(hour=end, minute=0, second=0, microsecond=0)
     by = morning.replace(hour=URGENT_H).timestamp()
-    c = n["power_cycle"]
+    c = action(n)
     ends = [n["at"]] + ([c["until"]] if c else []) + [p["until"] for p in n["pulls"].values() if "until" in p]
     return None if min(ends) < by else morning.timestamp()
+
+
+def calls(c: dict, now: float) -> int:
+    """How many of the CALLS_H warnings before the window ``c`` closes are
+    due. One that falls in QUIET_HOURS is due two hours before they start,
+    so that an hourly pass lands in between; the last waits for the window
+    to open."""
+    def awake(ts):
+        if QUIET_HOURS is None:
+            return ts
+        start, end = QUIET_HOURS
+        t = datetime.fromtimestamp(ts)
+        if end <= t.hour < start:
+            return ts
+        eve = t if t.hour >= start else t - timedelta(days=1)
+        return eve.replace(hour=start - 2, minute=0, second=0, microsecond=0).timestamp()
+    due = sum(awake(c["until"] - h * HOUR) <= now for h in CALLS_H)
+    return min(due, len(CALLS_H) - 1) if c["from"] > now else due
+
+
+def window_missed(prev: dict | None, cur: dict, devs, now: float, since: float) -> dict | None:
+    """The power-cycle window the last notice named, if it has closed, or the
+    forecast has lost it, with a unit not restarted in it, or since
+    ``since`` (about the last pass) where it had not opened by then:
+    {"left", "until"}."""
+    p = action(prev)
+    if p is None or p["until"] > now and action(cur) is not None and (
+            prev["power_cycle"] is None or cur["power_cycle"] is not None):
+        return None
+    booted = {d.name: max((b.hi for b in d.boots), default=0) for d in devs}
+    left = [u for u in p["units"] if booted.get(u, 0) < min(p["from"], since)]
+    return {"left": left, "until": p["until"]} if left else None
 
 
 def grade(state: dict, devs, now: float) -> list[dict]:
@@ -364,9 +495,9 @@ def run(state: dict | None, devs, now: float, cache=None):
     pass returned (None at first: nothing before now is graded); ``cache``
     holds the last notice for the same devices, since the remedy search
     takes some hundred forecasts."""
-    state = {"ledger": {}, "numbers": {}, "cursor": now, "notice": None, **(state or {})}
+    state = {"ledger": {}, "numbers": {}, "cursor": now, "notice": None, "missed": None, **(state or {})}
     state.setdefault("sent", state["notice"])     # the last notice sent, kept through a clear
-    fc = kf.forecast(devs, now)
+    fc, since = kf.forecast(devs, now), state["cursor"]
     events = check_events(grade(state, devs, now))
     # Who starts each new number, and when, as last forecast before the
     # number was on record. Kept apart from the ledger: a number another
@@ -421,7 +552,7 @@ def run(state: dict | None, devs, now: float, cache=None):
                                            if x.parent_key == future[0].parent_key)) if future else ())
     old = cache[1] if cache is not None else None
     if cache is None or cache[0] != key or old is not None and (
-            old["at"] <= now or old["power_cycle"] is not None and old["power_cycle"]["until"] < now):
+            old["at"] <= now or action(old) is not None and action(old)["until"] < now):
         cache = (key, notice(devs, now, fc))
     cur, prev = cache[1], state["notice"]
     sent = state["sent"] if state["sent"] is not None and state["sent"]["at"] > now else None
@@ -436,25 +567,37 @@ def run(state: dict | None, devs, now: float, cache=None):
                 "name": None, "sequence": prev["sequence"],
                 "note": f"no sleepy child is forecast two behind any more ({prev['sequence']} on "
                         f"{_d(prev['at'])} was)"}))
-        state["notice"] = None
+        state["notice"] = state["missed"] = None
     elif cur is not None:
-        # The phone hears of a new answer and of the window opening, each
-        # against the last notice sent; anything else that changed since the
-        # last one logged is logged at notice.
-        opened = cur["power_cycle"] is not None and cur["power_cycle"]["from"] <= now <= cur["power_cycle"]["until"]
+        # The phone hears of a new answer, of the window opening, of its end
+        # coming near and of its end missed, each against the last notice
+        # sent; anything else that changed since the last one logged is
+        # logged at notice. A missed window is kept until a warning says so.
+        c = action(cur)
+        opened = c is not None and c["from"] <= now <= c["until"]
+        missed = state["missed"] = window_missed(prev, cur, devs, now, since) or state["missed"]
         news = sent is None or not alike(sent, cur, now)
         changed = prev is None or not same(prev, cur, now)
-        if news or opened and not sent.get("window_sent"):
-            why = "first forecast" if sent is None else "changed" if news else "power-cycle window open"
+        # The calls made so far hold for a window that ends about then: one
+        # that has moved later than the last call allows is called again.
+        due = calls(c, now) if c else 0
+        made, end = sent.get("called") or (0, 0) if sent else (0, 0)
+        closing = due > (made if c and c["until"] <= end + CALLS_H[-1] * HOUR else 0)
+        if news or missed or opened and not sent.get("window_sent") or closing:
+            why = (MISSED if missed else "first forecast" if sent is None else "changed" if news
+                   else "power-cycle window open" if opened and not sent.get("window_sent") else CLOSING)
             wait = held_until(cur, now)
             if wait is None:
-                events.append(("key_stranding_forecast", "warning", {"name": None, **cur, "why": why,
-                                                                     "note": note(cur, now)}))
-                state["notice"] = state["sent"] = {**cur, "window_sent": opened}    # what later passes compare with
+                events.append(("key_stranding_forecast", "warning", {
+                    "name": None, **cur, "why": why, "title": title(cur, now, missed, why),
+                    "note": note(cur, now, missed)}))
+                state["notice"] = state["sent"] = {**cur, "window_sent": opened,    # what later passes compare with
+                                                   "called": [due, c["until"]] if c else None}
+                state["missed"] = None
             elif changed or not prev.get("held_until"):
                 events.append(("key_stranding_forecast", "notice", {
                     "name": None, **cur, "why": why, "held_until": wait,
-                    "note": f"Held until {_d(wait, '%H:%M')}: " + note(cur, now)}))
+                    "note": f"Held until {_d(wait, '%H:%M')}: " + note(cur, now, missed)}))
                 state["notice"] = {**cur, "held_until": wait}
         elif changed:
             events.append(("key_stranding_forecast", "notice", {

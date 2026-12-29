@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import tests  # noqa: F401  (the mDNS guard, installed on a direct run too: tests/no_lan)
+from threadwatch import keyforecast as kf
 from threadwatch import keynotice as kn
 from threadwatch.keyforecast import Device
 from threadwatch.keyguard import HOUR, Boot, Switch
@@ -60,7 +61,8 @@ class NoticeTest(unittest.TestCase):
         text = kn.note(n, T)
         self.assertIn("92 from Darkroom Monitor on ", text)
         self.assertIn("leaves 1 sleepy children two behind. A battery pull helps 1: Porch Sensor (", text)
-        self.assertIn("Power-cycling Darkroom Monitor between ", text)
+        self.assertTrue(text.startswith("Power-cycle Darkroom Monitor by "), text)
+        self.assertIsNone(n["defer"])
         self.assertIn("(open now)", text)
         self.assertTrue(text.endswith("key_stranding_forecast in docs/ALERTING.md."))
 
@@ -97,7 +99,7 @@ class NoticeTest(unittest.TestCase):
         self.assertIn("94 on ", text)
         self.assertIn("and 2 more later in the forecast. Battery pulls cannot help: 1 has a parent never ahead", text)
         self.assertIn("; 2 are two behind again at 95 on ", text)
-        self.assertIn("No power cycle the forecast tried prevents it.", text)
+        self.assertIn("No power cycle the forecast tried prevents it or puts it off.", text)
 
     def test_same_allows_times_to_move_less_than_an_hour(self):
         a = {"sequence": 94, "at": T, "two_behind": ["A"], "pulls": {"A": {"parent_behind": True}},
@@ -173,6 +175,65 @@ class NoticeTest(unittest.TestCase):
                 self.assertAlmostEqual(cycle["until"], T + 91 * HOUR, delta=kn.EDGE_S)
                 self.assertTrue(sent is None or kn.same(sent, n, now))      # nothing new to send
                 sent = sent or n
+
+
+def after_91():
+    """mesh() once 91 has come at T + 72 h: Darkroom took it as its first +1, so nothing is booked any more and the
+    window has closed, but its timer still starts 92 at T + 372 h."""
+    taken = Switch(T + 72 * HOUR + 5, 90, 91)
+    return [d if d.name == "Porch Sensor" else Device(d.name, d.stack, d.boots, d.switches + (taken,), d.parent)
+            for d in mesh()]
+
+
+def booted(devs, name, at):
+    return [Device(d.name, d.stack, d.boots + (Boot(at),), d.switches, d.parent, d.sleepy) if d.name == name else d
+            for d in devs]
+
+
+class DeferTest(unittest.TestCase):
+    now = T + 80 * HOUR
+
+    def test_after_a_missed_window_the_unit_that_starts_the_number_can_still_be_cycled(self):
+        # Porch takes 91 when its guard opens at T + 524 h. Darkroom, cycled now, books its next number for T + 752 h,
+        # eight hours after Mezzanine's 92: Porch is two behind only then.
+        devs, name = after_91(), "Darkroom Monitor"
+        n = kn.notice(devs, self.now)
+        self.assertEqual((n["sequence"], n["at"], n["power_cycle"]), (92, T + 372 * HOUR, None))
+        d = n["defer"]
+        self.assertEqual((d["units"], d["from"], d["to"]), ([name], self.now, T + 752 * HOUR))
+        self.assertAlmostEqual(d["until"], T + 372 * HOUR, delta=kn.EDGE_S)
+        text = kn.note(n, self.now)
+        self.assertTrue(text.startswith("Power-cycle Darkroom Monitor by "), text)
+        self.assertIn("That only buys time, until about ", text)
+        self.assertIn("the same units then need a second round, about ", text)
+        # The first round alone is not enough; with a second inside its window nothing is two behind.
+        again = (d["again"]["from"] + d["again"]["until"]) / 2
+        self.assertTrue(kf.forecast(devs, self.now, [(name, self.now)]).stranded)
+        self.assertEqual(kf.forecast(devs, self.now, [(name, self.now), (name, again)]).stranded, ())
+        # Once the first is done, the notice asks for the second by itself.
+        after = kn.notice(booted(devs, name, self.now), self.now + HOUR)
+        self.assertEqual((after["at"], after["power_cycle"]["units"]), (T + 752 * HOUR, [name]))
+
+    def test_one_with_nothing_two_behind_after_it_prevents_it(self):
+        d = {"units": ["U"], "from": T, "until": T + HOUR, "to": None, "again": None}
+        text = kn.note(advice(power_cycle=None, defer=d), T)
+        self.assertIn("(open now). That prevents this in the forecast: 94 from Loft on ", text)
+        self.assertNotIn("buys time", text)
+
+    def test_a_unit_that_adds_nothing_is_left_out(self):
+        # Attic was cycled an hour ago, so cycling it again would put things off by an hour more: not worth naming.
+        attic = clear("Attic Monitor", OLD, self.now - HOUR, key=91)
+        self.assertEqual(kn.notice(after_91() + [attic], self.now)["defer"]["units"], ["Darkroom Monitor"])
+
+    def test_no_current_logic_unit_and_none_ahead_of_its_parent(self):
+        devs = [Device(d.name, CURRENT, d.boots, d.switches, d.parent) if d.name == "Darkroom Monitor" else d
+                for d in after_91()]
+        n = kn.notice(devs, self.now)
+        self.assertTrue(n is None or n["defer"] is None or "Darkroom Monitor" not in n["defer"]["units"])
+        loft = armed("Loft Monitor", OLD, T + 70 * HOUR)            # on 90 until its guard opens, past 92
+        behind = [Device(d.name, d.stack, d.boots, d.switches, "Loft Monitor") if d.name == "Darkroom Monitor" else d
+                  for d in after_91()] + [loft]
+        self.assertIsNone(kn.notice(behind, self.now)["defer"])
 
 
 class NoticeFiringTest(unittest.TestCase):
@@ -401,7 +462,7 @@ class AdviceFiringTest(unittest.TestCase):
         state, fired, events = self.run_(None, at(23), a)
         self.assertEqual(fired, [("key_stranding_forecast", "notice", "first forecast")])
         self.assertEqual(events[-1][2]["held_until"], at(7, 1))
-        self.assertTrue(events[-1][2]["note"].startswith("Held until 07:00: 94 from Loft"))
+        self.assertTrue(events[-1][2]["note"].startswith("Held until 07:00: Power-cycle U between "))
         state, fired, _ = self.run_(state, at(2, 1), a)
         self.assertEqual(fired, [])
         state, fired, _ = self.run_(state, at(7, 1) + 60, a)
@@ -414,6 +475,95 @@ class AdviceFiringTest(unittest.TestCase):
                                  [("key_stranding_forecast", "warning", "first forecast")])
         self.assertIsNone(kn.held_until(soon, at(21)))
         self.assertEqual(kn.held_until(a, at(6, 1)), at(7, 1))
+
+
+    def cycle(self, start, until, **kw):
+        return advice(at=until + HOUR, power_cycle={"units": ["Darkroom Monitor"], "from": start, "until": until}, **kw)
+
+    def test_the_window_closing_is_called_a_day_and_four_hours_before(self):
+        self.daytime()
+        a = self.cycle(T, T + 100 * HOUR)
+        state, fired, events = self.run_(None, T, a)
+        self.assertEqual(events[-1][2]["title"], "Power-cycle Darkroom Monitor by " + kn._day(T + 100 * HOUR))
+        got = []
+        for h in range(1, 100):
+            state, fired, events = self.run_(state, T + h * HOUR, a)
+            got += [(h, sev, why, events[-1][2]["title"].split(":")[0]) for _e, sev, why in fired]
+        self.assertEqual(got, [(76, "warning", "power-cycle window closing", "Reminder"),
+                               (96, "warning", "power-cycle window closing", "Last chance")])
+
+    def test_a_window_that_moves_later_is_called_again_and_a_small_move_is_not(self):
+        self.daytime()
+        state, _, _ = self.run_(None, T, self.cycle(T, T + 50 * HOUR))
+        state, fired, _ = self.run_(state, T + 47 * HOUR, self.cycle(T, T + 50 * HOUR))
+        self.assertEqual([w for _e, _s, w in fired], ["power-cycle window closing"])
+        state, fired, _ = self.run_(state, T + 48 * HOUR, self.cycle(T, T + 50.5 * HOUR))
+        self.assertEqual(fired, [])
+        state, fired, _ = self.run_(state, T + 49 * HOUR, self.cycle(T, T + 60 * HOUR))
+        self.assertEqual([w for _e, _s, w in fired], ["power-cycle window closing"])
+        state, fired, events = self.run_(state, T + 57 * HOUR, self.cycle(T, T + 60 * HOUR))
+        self.assertTrue(events[-1][2]["title"].startswith("Last chance: "))
+
+    def test_a_call_in_the_quiet_hours_comes_the_evening_before(self):
+        day = datetime.fromtimestamp(T).date()
+        at = lambda h, d=0: datetime.combine(day + timedelta(days=d), dtime(h)).timestamp()
+        for until, first, last in ((at(18, 5), at(18, 4), at(14, 5)),       # both by day
+                                   (at(9, 5), at(9, 4), at(20, 4)),         # 05:00 is quiet: 20:00 the evening before
+                                   (at(2, 5), at(20, 3), at(20, 4))):       # 02:00 and 22:00 are
+            with self.subTest(hour=datetime.fromtimestamp(until).hour):
+                c = {"from": at(0), "until": until}
+                self.assertEqual([kn.calls(c, t) for t in (first - 60, first, last - 60, last)], [0, 1, 1, 2])
+        # The last chance waits for the window to open.
+        self.assertEqual(kn.calls({"from": at(16, 5), "until": at(18, 5)}, at(15, 5)), 1)
+
+    def test_a_missed_window_is_said_once_with_the_units_not_restarted(self):
+        self.daytime()
+        a = self.cycle(T, T + 10 * HOUR)
+        none = advice(at=T + 11 * HOUR + 60, power_cycle=None)
+        state, _, _ = self.run_(None, T, a)
+        state, fired, events = self.run_(state, T + 10 * HOUR + 60, none)
+        f = events[-1][2]
+        self.assertEqual(fired, [("key_stranding_forecast", "warning", "power-cycle window missed")])
+        self.assertTrue(f["title"].startswith("Power-cycle window missed. Key 94 cuts off 2 devices "), f["title"])
+        self.assertTrue(f["note"].startswith("The window to power-cycle Darkroom Monitor closed "), f["note"])
+        self.assertEqual(self.run_(state, T + 11 * HOUR, none)[1], [])
+
+    def test_a_window_the_forecast_loses_is_said_and_one_restarted_in_time_is_not(self):
+        a, none = self.cycle(T, T + 100 * HOUR), advice(at=T + 101 * HOUR, power_cycle=None)
+        since = T + HOUR
+        self.assertEqual(kn.window_missed(a, none, mesh(), T + 2 * HOUR, since),
+                         {"left": ["Darkroom Monitor"], "until": T + 100 * HOUR})
+        self.assertIn("is gone. ", kn.note(none, T + 2 * HOUR, {"left": ["U"], "until": T + 100 * HOUR}))
+        self.assertIsNone(kn.window_missed(a, a, mesh(), T + 2 * HOUR, since))
+        done = booted(mesh(), "Darkroom Monitor", T + 1.5 * HOUR)
+        self.assertIsNone(kn.window_missed(a, none, done, T + 2 * HOUR, since))
+        # Not open yet when it was restarted: that restart is why the window is gone.
+        self.assertIsNone(kn.window_missed(self.cycle(T + 50 * HOUR, T + 100 * HOUR), none, done, T + 2 * HOUR, since))
+
+    def test_a_missed_window_held_overnight_is_still_said_in_the_morning(self):
+        day = datetime.fromtimestamp(T).date()
+        at = lambda h, d=0: datetime.combine(day + timedelta(days=d), dtime(h)).timestamp()
+        none = advice(at=at(12, 9), power_cycle=None)
+        a = advice(at=at(12, 9), power_cycle={"units": ["Darkroom Monitor"], "from": at(12), "until": at(22)})
+        state, _, _ = self.run_(None, at(12), a)
+        state, fired, _ = self.run_(state, at(22) + 60, none)
+        self.assertEqual(fired, [("key_stranding_forecast", "notice", "power-cycle window missed")])
+        self.assertEqual(self.run_(state, at(2, 1), none)[1], [])
+        state, fired, events = self.run_(state, at(7, 1) + 60, none)
+        self.assertEqual(fired, [("key_stranding_forecast", "warning", "power-cycle window missed")])
+        self.assertIn("closed ", events[-1][2]["note"])
+
+    def test_a_power_cycle_that_puts_it_off_is_called_too(self):
+        self.daytime()
+        d = {"units": ["Darkroom Monitor"], "from": T, "until": T + 50 * HOUR, "to": T + 500 * HOUR, "again": None}
+        a = advice(at=T + 50 * HOUR + 60, power_cycle=None, defer=d)
+        old = advice(at=T + 50 * HOUR + 60, power_cycle=None)       # sent before there was one to name
+        state, _, _ = self.run_(None, T, old)
+        state, fired, _ = self.run_(state, T + HOUR, a)
+        self.assertEqual([w for _e, _s, w in fired], ["changed"])
+        state, fired, events = self.run_(state, T + 47 * HOUR, a)
+        self.assertEqual([w for _e, _s, w in fired], ["power-cycle window closing"])
+        self.assertIn("That only buys time", events[-1][2]["note"])
 
 
 class ChecksTest(unittest.TestCase):

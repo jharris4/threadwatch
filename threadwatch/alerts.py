@@ -106,6 +106,7 @@ TEMPLATE_FIELDS = {
     "name": "device name when the event concerns one device, else empty",
     "addr": "device extended address when present, else empty",
     "who": "name when known, else addr, else empty",
+    "title": "the detector's own title when it gives one, else event and who",
     "note": "detector's free-text hint when present, else empty",
     "summary": "one-line human summary: event, device, note",
     "record_json": "the whole event record as a JSON document",
@@ -191,6 +192,7 @@ def template_fields(record: dict, severity_values: dict | None = None) -> dict:
         "name": name,
         "addr": addr,
         "who": who,
+        "title": record.get("title") or f"{record.get('event', '')}: {who}",
         "note": record.get("note") or "",
         "summary": " - ".join(str(p) for p in parts),
         "record_json": json.dumps(record),
@@ -467,7 +469,7 @@ def _ntfy_preset(raw: dict) -> dict:
         headers["Authorization"] = f"Bearer {raw['token']}"
     body = {
         "topic": topic,
-        "title": raw.get("title", "{event}: {who}"),
+        "title": raw.get("title", "{title}"),
         "message": raw.get("message", "{note}"),
         "priority": "__PRIORITY__",
         "tags": raw.get("tags", ["{event}"]),

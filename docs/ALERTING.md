@@ -91,7 +91,7 @@ pages (docs/REVIEW.md) are the way to read them back. Fields common to all: `ts`
 | `key_lag_census` | info | `sequence`, `mesh_generation`, `counts` (devices per generation, fresh ones only), `behind_parent_1`, `behind_parent_2plus`, `routers_behind` (each: `name`, `addr`, `generation`, `lag`, and `parent` / `parent_generation` or `mesh_generation`), `unknown` (no fresh frame: not judged), `suspects` (the observation's first sender, then every device whose first frame on the new generation came while its parent was still fresh on the old one, entries as in `key_sequence_advanced`), `note`; `[keys] census_delay_s` after each advance |
 | `key_lag` | warning for a child, critical for a router; notice when `episode` > 1 (reopened within `[keys] rearm_s`) | `addr`, `name`, `role`, `generation`, `parent`, `parent_addr`, `parent_generation` (a child) or `mesh_generation` (a router), `lag`, `since`, `lagged_for_s`, `rssi_dbm`, `reception`, `polls_acked`, `episode`, `since_previous_s`, `note` |
 | `key_lag_cleared` | info | `addr`, `name`, `role`, `generation`, `parent`, `parent_addr`, `parent_generation` or `mesh_generation`, `since`, `lagged_for_s`, `rejoined`, `rejoin_ts`, `note`; only after a `key_lag` went out |
-| `key_stranding_forecast` | warning, or notice for a change that leaves the advice as it was and for a warning held overnight | `sequence` (the number that strands), `at`, `started_by`, `two_behind` (the sleepy children), `later` (children first left two behind by a later number in the forecast), `pulls` (each child: `from` / `until` where a battery pull keeps it from being two behind, else `parent_behind` or `again` / `at`, the number that strands it after any pull), `power_cycle` (`units`, `from`, `until`, or null), `why` (`first forecast`, `changed`, `power-cycle window open`; at notice also `updated` and `forecast again`), `held_until` (held overnight only), `note`. See "Key guard forecast" below |
+| `key_stranding_forecast` | warning, or notice for a change that leaves the advice as it was and for a warning held overnight | `sequence` (the number that strands), `at`, `started_by`, `two_behind` (the sleepy children), `later` (children first left two behind by a later number in the forecast), `pulls` (each child: `from` / `until` where a battery pull keeps it from being two behind, else `parent_behind` or `again` / `at`, the number that strands it after any pull), `power_cycle` (`units`, `from`, `until`, or null), `defer` (where `power_cycle` is null, a power cycle that puts the stranding off: `units`, `from`, `until`, `to`, the next stranding after it, and `again`, the window for a second round; or null), `title`, `why` (`first forecast`, `changed`, `power-cycle window open`, `power-cycle window closing`, `power-cycle window missed`; at notice also `updated` and `forecast again`), `held_until` (held overnight only), `note`. See "Key guard forecast" below |
 | `key_stranding_cleared` | info | `sequence`, `note`: no sleepy child is forecast two behind any more. Not sent when the stranding came true |
 | `key_forecast_check` | info | `name`, `sequence`, `switches` (each `name`, `old`, `new`, `at` (first seen on the new key), `unheard_from` (for a switch first seen after a gap, the last frame on the old key: it came somewhere in between; else null), `forecast_at`, `kind`: `as forecast`, `late`, `early`, `not forecast`, `at a boot` or `not seen`), `note`. One per new number, one for the rest of each hourly pass |
 | `key_switch_unforecast` | notice | `name` (when one), `switches` as above, `note`: a switch taken early or with no forecast, on a device whose stack is known |
@@ -980,9 +980,20 @@ The model, per stack:
   it never follows a number, and its own rotations start none. `/keys` lists
   such a child.
 
+The title and the first sentence say what to do and by when ("Power-cycle 4
+devices by Mon 01-04 17:30"); a window that has not opened is "Not yet". The
+reasons come after.
+
 The notice goes out as a warning when the forecast first leaves a child two
-behind, again when its advice changes, and again when its power-cycle window
-opens. The advice changes, against the last warning sent, when the number
+behind, when its advice changes, when its power-cycle window opens, and twice
+before the window closes: 24 h before ("Reminder") and 4 h before ("Last
+chance"), `CALLS_H` in `keynotice.py`. A call that would fall in the quiet
+hours below comes at 20:00 the evening before them. A window that moves later
+is called again; restarting the units ends the calls, because the forecast
+changes. When a window closes with one of its units not restarted, or the
+forecast loses it, the next warning starts by saying so and names the units.
+
+The advice changes, against the last warning sent, when the number
 differs; when the units to power-cycle differ, or a power cycle appears or
 goes; when either end of the power-cycle window moves by more than 12 h;
 when the set of children a battery pull helps differs; when the stranding
@@ -1030,6 +1041,13 @@ hypothetical boot:
   unit is left out only if the rest prevent the stranding at every time in
   the window, never for a later or a shorter one. A unit ahead of its parent
   at the time is never named: a reboot does not take a key back.
+- Where no such power cycle prevents the stranding, one that puts it off by
+  7 days or more (`DEFER_S`): the old-logic unit that starts the number that
+  strands, then the one that starts the next number that does, and so on,
+  each added only where it puts the stranding off by another day. The note
+  says until when, and the window in which the same units then need a second
+  round. It covers a number started by an ordinary 28-day rotation too, and
+  a missed window.
 
 The search tries a boot every 6 h from now to the stranding and either side
 of every switch in the forecast (where a window starts or ends), and finds
@@ -1037,9 +1055,8 @@ each window's edges to the minute: a few hundred forecasts, on a worker
 thread, redone when the journal, the parents or the forecast's first
 stranding change, or when its window has passed. Its limits: a window that
 falls between two of those times can be missed, so "cannot help" means none
-of the times tried; only units with a number booked are tried for a power
-cycle, so a stranding started by a unit's ordinary 28-day rotation gets "no
-power cycle tried"; and a child already two behind is left to `key_lag`.
+of the times tried; a power cycle that puts a stranding off is looked for from one
+time a day; and a child already two behind is left to `key_lag`.
 
 `key_forecast_check` grades each recorded switch 75 min after it (so the
 hourly boot read can land first) against the last forecast made before it,
@@ -1183,6 +1200,7 @@ these derived fields:
 | `{time}` | local `YYYY-MM-DD HH:MM:SS` |
 | `{name}` `{addr}` `{note}` | empty string when absent (`addr` falls back to `src`) |
 | `{who}` | `name`, else `addr`, else empty |
+| `{title}` | the record's own `title` where the detector gives one (`key_stranding_forecast`), else `event: who` |
 | `{summary}` | `event - name-or-addr - note`, the one-liner for chat channels |
 | `{record_json}` | the whole record, as a JSON string |
 | `{hostname}` | capture host |
@@ -1205,7 +1223,7 @@ type = "ntfy"
 url = "https://ntfy.example.net"      # server root, not the topic URL
 topic = "alerts"
 token = "${NTFY_TOKEN}"               # omit for servers that allow anonymous publish
-# title = "{event}: {who}"            # defaults shown; {who} = name, else address
+# title = "{title}"                   # defaults shown; {title} = the detector's own, else "event: name or address"
 # message = "{note}"
 # tags = ["{event}"]
 # priority = { info = 2, notice = 3, warning = 4, critical = 5 }

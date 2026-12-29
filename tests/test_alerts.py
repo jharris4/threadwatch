@@ -118,6 +118,11 @@ class SinkBuildTests(unittest.TestCase):
         self.assertEqual(doc["priority"], 4)
         self.assertEqual(doc["tags"], ["device_quiet"])
 
+    def test_a_records_own_title_is_the_ntfy_title(self):
+        rec = {"event": "key_stranding_forecast", "severity": "warning", "ts": 1.0, "title": "Power-cycle 2 devices"}
+        sinks = alerts.build_sinks({"sinks": [{"type": "ntfy", "url": "https://n.example", "topic": "alerts"}]}, print)
+        self.assertEqual(json.loads(sinks[0].payload(rec))["title"], "Power-cycle 2 devices")
+
     def test_ntfy_title_falls_back_to_address_when_unnamed(self):
         sinks = alerts.build_sinks({"sinks": [{"type": "ntfy", "url": "https://n.example",
                                                "topic": "alerts"}]}, print)

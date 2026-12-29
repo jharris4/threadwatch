@@ -203,9 +203,9 @@ LEGEND = [
     ("key_stranding_forecast", "Key stranding forecast",
      "The key guard forecast leaves a sleepy child two key generations behind its parent: which number, "
      "when, which children, and the battery pulls and power cycles the forecast has tested that prevent it. "
-     "Warning when first forecast, when the advice changes and when the power-cycle window opens, held "
-     "from 22:00 to 07:00 unless it cannot wait; a change that leaves the advice as it was is a notice. See "
-     "Key guard forecast in docs/ALERTING.md."),
+     "Warning when first forecast, when the advice changes, when the power-cycle window opens, a day and "
+     "four hours before it closes, and when it was missed, held from 22:00 to 07:00 unless it cannot wait; "
+     "a change that leaves the advice as it was is a notice. See Key guard forecast in docs/ALERTING.md."),
     ("key_stranding_cleared", "Key stranding no longer forecast",
      "No sleepy child is forecast two behind any more. Information only."),
     ("key_forecast_check", "Key forecast check",
